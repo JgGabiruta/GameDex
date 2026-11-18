@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "GameDex",
+    "slug": "gamedex",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#161616",
+    "ios": {
+      "supportsTablet": false
+    },
+    "plugins": [
+      "@react-native-community/datetimepicker",
+      "expo-font",
+      "expo-status-bar"
+    ]
+  }
+}
