@@ -7,7 +7,7 @@
  *  - "Trocar" / o card vazio abrem o SelectGame, que volta para cá com
  *    `navigation.popTo('LogGame', { gameId })`.
  *  - Se o usuário já tem registro do jogo, o formulário abre preenchido e
- *    salvar ATUALIZA o registro (o `saveDiaryEntry` do Contexto faz "upsert").
+ *    salvar ATUALIZA o registro (a API faz "upsert" por usuário + jogo).
  *
  * Estado: o formulário fica num componente interno com `key={gameId}`.
  * Quando o jogo muda, o React descarta o formulário antigo e cria um novo,
@@ -141,6 +141,9 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
   const [review, setReview] = useState(existing?.review ?? '');
   const [containsSpoilers, setContainsSpoilers] = useState(existing?.containsSpoilers ?? false);
   const [sharedToFeed, setSharedToFeed] = useState(existing?.sharedToFeed ?? true);
+  // Chamada à API em andamento: o botão que a disparou mostra o spinner e
+  // os dois ficam bloqueados (evita salvar duas vezes ou salvar e remover juntos).
+  const [pending, setPending] = useState<'save' | 'remove' | null>(null);
 
   // ---- Regras de exibição conforme o status ----
   const isWishlist = status === 'quero_jogar';
@@ -150,8 +153,8 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
 
   const openSelectGame = () => navigation.navigate('SelectGame', { target: { type: 'log' } });
 
-  const handleSave = () => {
-    if (!game || !platform) return;
+  const handleSave = async () => {
+    if (!game || !platform || pending) return;
 
     // Horas só valem para status diferentes de "Quero Jogar" (campo oculto).
     let hoursPlayed: number | null | undefined;
@@ -163,7 +166,8 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
       }
     }
 
-    const result = saveDiaryEntry({
+    setPending('save');
+    const result = await saveDiaryEntry({
       gameId: game.id,
       status,
       platform,
@@ -176,6 +180,7 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
       startedAt: status === 'jogando' ? dateToISO(startedAt) : undefined,
       finishedAt: status === 'zerado' || status === 'abandonado' ? dateToISO(finishedAt) : undefined,
     });
+    setPending(null);
 
     if (!result.ok) {
       Alert.alert('Não foi possível salvar', result.error);
@@ -185,14 +190,16 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
   };
 
   const handleRemove = () => {
-    if (!existing || !game) return;
+    if (!existing || !game || pending) return;
     Alert.alert('Remover do diário', `O registro de ${game.title} será apagado do seu diário.`, [
       { text: 'Cancelar', style: 'cancel' },
       {
         text: 'Remover',
         style: 'destructive',
-        onPress: () => {
-          const result = removeDiaryEntry(existing.id);
+        onPress: async () => {
+          setPending('remove');
+          const result = await removeDiaryEntry(existing.id);
+          setPending(null);
           if (!result.ok) {
             Alert.alert('Não foi possível remover', result.error);
             return;
@@ -285,9 +292,21 @@ function LogGameForm({ gameId, navigation }: { gameId: string | undefined; navig
         </View>
 
         <View style={styles.actions}>
-          <Button title="Salvar registro" onPress={handleSave} disabled={!game || !platform} />
+          <Button
+            title="Salvar registro"
+            onPress={handleSave}
+            disabled={!game || !platform || pending === 'remove'}
+            loading={pending === 'save'}
+          />
           {existing ? (
-            <Button title="Remover do diário" variant="secondary" icon="trash-2" onPress={handleRemove} />
+            <Button
+              title="Remover do diário"
+              variant="secondary"
+              icon="trash-2"
+              onPress={handleRemove}
+              disabled={pending === 'save'}
+              loading={pending === 'remove'}
+            />
           ) : null}
         </View>
       </View>

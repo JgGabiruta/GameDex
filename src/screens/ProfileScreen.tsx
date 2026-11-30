@@ -405,9 +405,14 @@ function EditProfileSheet({ user, onClose }: { user: User; onClose: () => void }
   const { updateProfile } = useGameDex();
   const [name, setName] = useState(user.name);
   const [bio, setBio] = useState(user.bio);
+  // Enviando para a API: spinner no botão e nada de duplo toque.
+  const [saving, setSaving] = useState(false);
 
-  const save = () => {
-    const result = updateProfile({ name, bio });
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    const result = await updateProfile({ name, bio });
+    setSaving(false);
     if (!result.ok) {
       Alert.alert('Não foi possível salvar', result.error);
       return;
@@ -433,7 +438,7 @@ function EditProfileSheet({ user, onClose }: { user: User; onClose: () => void }
         showCounter
         placeholder="Conte um pouco sobre você."
       />
-      <Button title="Salvar" onPress={save} />
+      <Button title="Salvar" onPress={save} loading={saving} />
     </BottomSheet>
   );
 }
@@ -450,6 +455,7 @@ function FavoritesSheet({
 }) {
   const { setFavoriteGames } = useGameDex();
   const [selected, setSelected] = useState<string[]>(initialIds);
+  const [saving, setSaving] = useState(false);
 
   const toggle = (gameId: string) => {
     if (selected.includes(gameId)) {
@@ -463,8 +469,11 @@ function FavoritesSheet({
     setSelected([...selected, gameId]);
   };
 
-  const save = () => {
-    const result = setFavoriteGames(selected);
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    const result = await setFavoriteGames(selected);
+    setSaving(false);
     if (!result.ok) {
       Alert.alert('Não foi possível salvar', result.error);
       return;
@@ -504,7 +513,7 @@ function FavoritesSheet({
           );
         }}
       />
-      <Button title="Salvar" onPress={save} />
+      <Button title="Salvar" onPress={save} loading={saving} />
     </BottomSheet>
   );
 }

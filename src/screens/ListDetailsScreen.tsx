@@ -9,6 +9,7 @@
  * O dono (inclusive da wishlist) pode adicionar jogos e remover com toque longo.
  */
 import { Ionicons } from '@expo/vector-icons';
+import { useState } from 'react';
 import { Alert, FlatList, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 
 import {
@@ -43,11 +44,25 @@ export default function ListDetailsScreen({ route, navigation }: RootStackScreen
     deleteList,
     removeGameFromList,
   } = useGameDex();
-  // Hook chamado antes de qualquer retorno antecipado (regra dos hooks).
+  // Hooks chamados antes de qualquer retorno antecipado (regra dos hooks).
   const { width: screenWidth } = useWindowDimensions();
+  // Ação em andamento no servidor (excluir, salvar, remover jogo): enquanto
+  // não volta, novos toques são ignorados para não duplicar a chamada.
+  const [busy, setBusy] = useState(false);
 
   const list = getListById(listId);
   const goBack = () => navigation.goBack();
+
+  /** Executa uma ação da API marcando a tela como ocupada durante ela. */
+  const runAction = async (task: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await task();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   // Lista inexistente (ex.: acabou de ser excluída): só a barra com voltar.
   if (!list) {
@@ -91,14 +106,15 @@ export default function ListDetailsScreen({ route, navigation }: RootStackScreen
       {
         text: 'Excluir',
         style: 'destructive',
-        onPress: () => {
-          const result = deleteList(list.id);
-          if (!result.ok) {
-            Alert.alert('Não foi possível excluir', result.error);
-            return;
-          }
-          navigation.goBack();
-        },
+        onPress: () =>
+          runAction(async () => {
+            const result = await deleteList(list.id);
+            if (!result.ok) {
+              Alert.alert('Não foi possível excluir', result.error);
+              return;
+            }
+            navigation.goBack();
+          }),
       },
     ]);
   };
@@ -113,10 +129,11 @@ export default function ListDetailsScreen({ route, navigation }: RootStackScreen
   };
 
   /** Salva/remove a lista de outra pessoa da aba "Salvas". */
-  const handleToggleSaved = () => {
-    const result = toggleSavedList(list.id);
-    if (!result.ok) Alert.alert('Não foi possível salvar', result.error);
-  };
+  const handleToggleSaved = () =>
+    runAction(async () => {
+      const result = await toggleSavedList(list.id);
+      if (!result.ok) Alert.alert('Não foi possível salvar', result.error);
+    });
 
   /** Toque longo numa capa (só o dono): confirma e remove o jogo da lista. */
   const confirmRemoveGame = (game: Game) => {
@@ -125,10 +142,11 @@ export default function ListDetailsScreen({ route, navigation }: RootStackScreen
       {
         text: 'Remover',
         style: 'destructive',
-        onPress: () => {
-          const result = removeGameFromList(list.id, game.id);
-          if (!result.ok) Alert.alert('Não foi possível remover', result.error);
-        },
+        onPress: () =>
+          runAction(async () => {
+            const result = await removeGameFromList(list.id, game.id);
+            if (!result.ok) Alert.alert('Não foi possível remover', result.error);
+          }),
       },
     ]);
   };
@@ -200,7 +218,7 @@ export default function ListDetailsScreen({ route, navigation }: RootStackScreen
             game={item}
             variant="poster"
             onPress={() => navigation.navigate('GameDetails', { gameId: item.id })}
-            onLongPress={isOwner ? () => confirmRemoveGame(item) : undefined}
+            onLongPress={isOwner && !busy ? () => confirmRemoveGame(item) : undefined}
             accessibilityLabel={
               isOwner ? `${item.title}. Toque longo para remover da lista` : item.title
             }

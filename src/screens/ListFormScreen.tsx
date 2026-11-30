@@ -68,6 +68,8 @@ export default function ListFormScreen({ route, navigation }: RootStackScreenPro
   const [visibility, setVisibility] = useState<Visibility>(
     editing && !editing.isPublic ? 'private' : 'public',
   );
+  // Enviando para a API: o botão mostra o spinner e não aceita outro toque.
+  const [submitting, setSubmitting] = useState(false);
 
   const close = () => navigation.goBack();
 
@@ -95,7 +97,17 @@ export default function ListFormScreen({ route, navigation }: RootStackScreenPro
 
   const canSubmit = title.trim().length > 0;
 
-  function handleSubmit() {
+  async function handleSubmit() {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      await submit();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function submit() {
     const input = {
       title,
       description,
@@ -103,7 +115,7 @@ export default function ListFormScreen({ route, navigation }: RootStackScreenPro
     };
 
     if (editing) {
-      const result = updateList(editing.id, input);
+      const result = await updateList(editing.id, input);
       if (!result.ok) {
         Alert.alert('Não foi possível salvar', result.error);
         return;
@@ -112,7 +124,7 @@ export default function ListFormScreen({ route, navigation }: RootStackScreenPro
       return;
     }
 
-    const result = createList({ ...input, gameIds: addGameId ? [addGameId] : undefined });
+    const result = await createList({ ...input, gameIds: addGameId ? [addGameId] : undefined });
     if (!result.ok) {
       Alert.alert('Não foi possível criar a lista', result.error);
       return;
@@ -178,6 +190,7 @@ export default function ListFormScreen({ route, navigation }: RootStackScreenPro
             title={editing ? 'Salvar alterações' : 'Criar lista'}
             onPress={handleSubmit}
             disabled={!canSubmit}
+            loading={submitting}
             style={styles.submit}
           />
         </ScrollView>

@@ -9,7 +9,7 @@
  *    na lista aparecem com um "✓" e não podem ser escolhidos de novo.
  */
 import { useMemo, useState } from 'react';
-import { Alert, FlatList, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, FlatList, StyleSheet, View } from 'react-native';
 
 import {
   EmptyState,
@@ -29,6 +29,9 @@ export default function SelectGameScreen({ route, navigation }: RootStackScreenP
   const { target } = route.params;
   const { searchGames, getListById, addGameToList } = useGameDex();
   const [query, setQuery] = useState('');
+  // Jogo sendo adicionado à lista (chamada à API em andamento): bloqueia a
+  // lista para um segundo toque não adicionar outro jogo antes de fechar.
+  const [addingId, setAddingId] = useState<string | null>(null);
 
   // Resultado da busca (lista completa quando a busca está vazia).
   const results = useMemo(() => searchGames(query), [searchGames, query]);
@@ -38,12 +41,15 @@ export default function SelectGameScreen({ route, navigation }: RootStackScreenP
   const list = listId ? getListById(listId) : undefined;
   const alreadyInList = useMemo(() => new Set(list?.gameIds ?? []), [list]);
 
-  const handleSelect = (game: Game) => {
+  const handleSelect = async (game: Game) => {
     if (target.type === 'log') {
       navigation.popTo('LogGame', { gameId: game.id });
       return;
     }
-    const result = addGameToList(target.listId, game.id);
+    if (addingId) return;
+    setAddingId(game.id);
+    const result = await addGameToList(target.listId, game.id);
+    setAddingId(null);
     if (!result.ok) {
       Alert.alert('Não foi possível adicionar', result.error);
       return;
@@ -87,6 +93,7 @@ export default function SelectGameScreen({ route, navigation }: RootStackScreenP
         renderItem={({ item }) => {
           // Jogo já na lista: "✓" à direita e linha desabilitada.
           const added = alreadyInList.has(item.id);
+          const adding = addingId === item.id;
           return (
             <GameCard
               game={item}
@@ -95,9 +102,13 @@ export default function SelectGameScreen({ route, navigation }: RootStackScreenP
               framed={false}
               subtitle={`${item.releaseYear} · ${item.developer}`}
               onPress={() => handleSelect(item)}
-              disabled={added}
+              disabled={added || addingId !== null}
               right={
-                added ? <Feather name="check" size={ICON_SIZE.md} color={colors.icon} /> : null
+                adding ? (
+                  <ActivityIndicator color={colors.icon} />
+                ) : added ? (
+                  <Feather name="check" size={ICON_SIZE.md} color={colors.icon} />
+                ) : null
               }
               accessibilityLabel={added ? `${item.title}, já está na lista` : item.title}
             />

@@ -33,9 +33,9 @@ import {
   type SegmentOption,
 } from '../components';
 import { useGameDex } from '../context/GameDexContext';
-import { MOCK_CREDENTIALS } from '../data/mocks';
+import { DEMO_CREDENTIALS } from '../data/demoAccount';
 import type { RootStackScreenProps } from '../routes/types';
-import { colors, layout, spacing, textVariants } from '../theme';
+import { colors, layout, radius, spacing, textVariants } from '../theme';
 import type { SocialProvider } from '../types';
 
 type AuthMode = 'signin' | 'signup';
@@ -53,11 +53,20 @@ const LOGO_ICON_SIZE = 34;
 const SOCIAL_ICON_SIZE = 18;
 
 /** Em desenvolvimento os campos já vêm com a conta demo; em produção, vazios. */
-const INITIAL_IDENTIFIER: string = __DEV__ ? MOCK_CREDENTIALS.identifier : '';
-const INITIAL_PASSWORD: string = __DEV__ ? MOCK_CREDENTIALS.password : '';
+const INITIAL_IDENTIFIER: string = __DEV__ ? DEMO_CREDENTIALS.identifier : '';
+const INITIAL_PASSWORD: string = __DEV__ ? DEMO_CREDENTIALS.password : '';
 
 export default function LoginScreen(_props: RootStackScreenProps<'Login'>) {
-  const { signIn, signUp, signInWithProvider, requestPasswordReset, isAuthenticating } = useGameDex();
+  const {
+    signIn,
+    signUp,
+    signInWithProvider,
+    requestPasswordReset,
+    isAuthenticating,
+    restoreError,
+    retryRestore,
+  } = useGameDex();
+  const [retrying, setRetrying] = useState(false);
 
   const [mode, setMode] = useState<AuthMode>('signin');
   const [pending, setPending] = useState<PendingAction | null>(null);
@@ -122,7 +131,19 @@ export default function LoginScreen(_props: RootStackScreenProps<'Login'>) {
       if (!result.ok) Alert.alert('Não foi possível entrar', result.error);
     });
 
-  const busy = isAuthenticating || pending !== null;
+  /** "Tentar novamente" do aviso de sessão não restaurada. */
+  async function handleRetryRestore() {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await retryRestore();
+    } finally {
+      // Se a sessão voltou, a tela já foi desmontada; no React 19 isso é inofensivo.
+      setRetrying(false);
+    }
+  }
+
+  const busy = isAuthenticating || pending !== null || retrying;
   const isSignIn = mode === 'signin';
 
   return (
@@ -144,6 +165,25 @@ export default function LoginScreen(_props: RootStackScreenProps<'Login'>) {
             </Text>
             <Text style={[textVariants.bodySecondary, styles.center]}>Seu diário definitivo de jogos</Text>
           </View>
+
+          {/* Havia uma sessão salva, mas não deu para restaurá-la (API fora do ar, sem rede...). */}
+          {restoreError ? (
+            <View style={styles.restoreBanner} accessibilityRole="alert">
+              <View style={styles.restoreHeader}>
+                <Ionicons name="cloud-offline-outline" size={SOCIAL_ICON_SIZE} color={colors.icon} />
+                <Text style={[textVariants.body, styles.restoreTitle]}>Não foi possível restaurar sua sessão</Text>
+              </View>
+              <Text style={textVariants.bodySecondary}>{restoreError}</Text>
+              <Button
+                variant="secondary"
+                size="sm"
+                title="Tentar novamente"
+                onPress={handleRetryRestore}
+                loading={retrying}
+                disabled={busy}
+              />
+            </View>
+          ) : null}
 
           <SegmentedControl
             variant="contained"
@@ -319,6 +359,24 @@ const styles = StyleSheet.create({
   },
   segment: {
     marginTop: spacing.xxl,
+  },
+  restoreBanner: {
+    marginTop: spacing.xxl,
+    padding: spacing.lg,
+    gap: spacing.md,
+    borderRadius: radius.xl,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    backgroundColor: colors.surface,
+  },
+  restoreHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  restoreTitle: {
+    flex: 1,
+    fontWeight: '600',
   },
   // ~24pt entre os grupos do formulário (rótulo→caixa = 8pt, vem do TextField)
   form: {

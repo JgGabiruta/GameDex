@@ -63,6 +63,10 @@ export default function GameDetailsScreen({ route, navigation }: RootStackScreen
 
   // Estado local: BottomSheet "Adicionar à lista" aberto/fechado.
   const [listSheetOpen, setListSheetOpen] = useState(false);
+  // Chamadas à API em andamento: desabilitam o botão que as disparou
+  // (evita duplo toque enquanto o servidor responde).
+  const [wishlistPending, setWishlistPending] = useState(false);
+  const [pendingListId, setPendingListId] = useState<string | null>(null);
 
   // Só entram na seção as atividades que têm texto de resenha.
   const reviews = useMemo(
@@ -95,14 +99,22 @@ export default function GameDetailsScreen({ route, navigation }: RootStackScreen
 
   const openLog = () => navigation.navigate('LogGame', { gameId: game.id });
 
-  const handleToggleWishlist = () => {
-    const result = toggleWishlist(game.id);
+  const handleToggleWishlist = async () => {
+    if (wishlistPending) return;
+    setWishlistPending(true);
+    const result = await toggleWishlist(game.id);
+    setWishlistPending(false);
     if (!result.ok) Alert.alert('Ops', result.error);
   };
 
   /** Toque numa lista do sheet: adiciona o jogo (ou remove, se já estiver nela). */
-  const handleToggleInList = (listId: string, contains: boolean) => {
-    const result = contains ? removeGameFromList(listId, game.id) : addGameToList(listId, game.id);
+  const handleToggleInList = async (listId: string, contains: boolean) => {
+    if (pendingListId) return; // uma lista por vez
+    setPendingListId(listId);
+    const result = await (contains
+      ? removeGameFromList(listId, game.id)
+      : addGameToList(listId, game.id));
+    setPendingListId(null);
     if (!result.ok) Alert.alert('Ops', result.error);
   };
 
@@ -152,6 +164,7 @@ export default function GameDetailsScreen({ route, navigation }: RootStackScreen
           </HeroButton>
           <HeroButton
             onPress={handleToggleWishlist}
+            disabled={wishlistPending}
             accessibilityLabel={inWishlist ? 'Remover de Quero jogar' : 'Adicionar a Quero jogar'}
           >
             {/* Feather não tem marcador preenchido: o estado "salvo" usa Ionicons. */}
@@ -276,14 +289,20 @@ export default function GameDetailsScreen({ route, navigation }: RootStackScreen
           ) : (
             myLists.map((list) => {
               const contains = list.gameIds.includes(game.id);
+              const isPending = pendingListId === list.id;
               return (
                 <Pressable
                   key={list.id}
                   onPress={() => handleToggleInList(list.id, contains)}
+                  disabled={pendingListId !== null}
                   accessibilityRole="button"
-                  accessibilityState={{ selected: contains }}
+                  accessibilityState={{ selected: contains, busy: isPending }}
                   accessibilityLabel={list.title}
-                  style={({ pressed }) => [styles.sheetRow, pressed && styles.sheetRowPressed]}
+                  style={({ pressed }) => [
+                    styles.sheetRow,
+                    pressed && styles.sheetRowPressed,
+                    isPending && styles.pressed,
+                  ]}
                 >
                   <Feather
                     name={list.isPublic ? 'globe' : 'lock'}
@@ -328,19 +347,24 @@ export default function GameDetailsScreen({ route, navigation }: RootStackScreen
 function HeroButton({
   onPress,
   accessibilityLabel,
+  disabled = false,
   children,
 }: {
   onPress: () => void;
   accessibilityLabel: string;
+  /** Enquanto a ação anterior não volta do servidor. */
+  disabled?: boolean;
   children: ReactNode;
 }) {
   return (
     <Pressable
       onPress={onPress}
+      disabled={disabled}
       hitSlop={spacing.xs}
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel}
-      style={({ pressed }) => [styles.heroButton, pressed && styles.pressed]}
+      accessibilityState={{ disabled, busy: disabled }}
+      style={({ pressed }) => [styles.heroButton, (pressed || disabled) && styles.pressed]}
     >
       {children}
     </Pressable>

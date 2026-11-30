@@ -95,8 +95,10 @@ export function ReviewCard({ entry, variant = 'feed', onPressGame, style }: Revi
       { text: 'Cancelar', style: 'cancel' as const },
     ]);
 
-  const handleLike = () => {
-    const result = toggleEntryLike(entry.id);
+  // A curtida é otimista no Contexto: o coração muda na hora e só volta
+  // (com o aviso abaixo) se o servidor recusar.
+  const handleLike = async () => {
+    const result = await toggleEntryLike(entry.id);
     if (!result.ok) Alert.alert('Não foi possível curtir', result.error);
   };
 

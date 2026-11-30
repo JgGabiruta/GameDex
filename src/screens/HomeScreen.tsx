@@ -8,9 +8,11 @@
  *  4. Feed de atividades ("Atividade dos amigos" / "Em alta na comunidade"),
  *     um <ReviewCard variant="feed"> por atividade.
  *  5. Rodapé com a mensagem de fim do feed (ou de feed vazio).
+ *
+ * Puxar a lista para baixo recarrega os dados da API (`refresh` do Contexto).
  */
 import { useCallback, useState } from 'react';
-import { Alert, FlatList, StyleSheet, View, type ListRenderItem } from 'react-native';
+import { Alert, FlatList, RefreshControl, StyleSheet, View, type ListRenderItem } from 'react-native';
 
 import {
   Button,
@@ -25,7 +27,7 @@ import {
 } from '../components';
 import { useGameDex } from '../context/GameDexContext';
 import type { MainTabScreenProps } from '../routes/types';
-import { layout, spacing } from '../theme';
+import { colors, layout, spacing } from '../theme';
 import { PLATFORM_SHORT_LABELS, type DiaryEntry } from '../types';
 
 // ---------------------------------------------------------------------------
@@ -68,8 +70,17 @@ function CardSeparator() {
 // ---------------------------------------------------------------------------
 
 export default function HomeScreen({ navigation }: MainTabScreenProps<'Home'>) {
-  const { continuePlaying, followingFeed, forYouFeed, getGameById } = useGameDex();
+  const { continuePlaying, followingFeed, forYouFeed, getGameById, refresh } = useGameDex();
   const [tab, setTab] = useState<FeedTab>('following');
+  const [refreshing, setRefreshing] = useState(false);
+
+  // Puxar para atualizar: recarrega da API o feed (e o resto da sessão).
+  const handleRefresh = useCallback(async () => {
+    setRefreshing(true);
+    const result = await refresh();
+    setRefreshing(false);
+    if (!result.ok) Alert.alert('Não foi possível atualizar', result.error);
+  }, [refresh]);
 
   const feed = tab === 'following' ? followingFeed : forYouFeed;
   const copy = FEED_COPY[tab];
@@ -162,6 +173,15 @@ export default function HomeScreen({ navigation }: MainTabScreenProps<'Home'>) {
         ItemSeparatorComponent={CardSeparator}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={handleRefresh}
+            tintColor={colors.textSecondary}
+            colors={[colors.onPrimary]}
+            progressBackgroundColor={colors.primary}
+          />
+        }
       />
     </ScreenContainer>
   );
