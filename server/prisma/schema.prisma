@@ -1,0 +1,317 @@
+// =============================================================================
+// GameDex — modelo de dados (PostgreSQL via Prisma ORM)
+//
+// Segue o DER do projeto: tabelas e colunas em snake_case (português) via
+// @@map / @map e chaves primárias inteiras (SERIAL). Os modelos do Prisma usam
+// camelCase para o código TypeScript ficar idiomático.
+//
+// Colunas/tabelas marcadas como "EXTENSÃO" não estavam no DER original e foram
+// adicionadas porque o app já usa essas funcionalidades.
+//
+// Restrições CHECK não são expressáveis no Prisma: elas estão escritas à mão
+// no SQL da migration inicial (prisma/migrations/*_init/migration.sql).
+// =============================================================================
+
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  // Índice único PARCIAL em interacao_resenha (uma curtida por usuário/registro).
+  previewFeatures = ["partialIndexes"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// -----------------------------------------------------------------------------
+// Usuários e relação de seguidores
+// -----------------------------------------------------------------------------
+
+model Usuario {
+  id                      Int       @id @default(autoincrement()) @map("id_usuario")
+  nomeCompleto            String    @map("nome_completo") @db.VarChar(120)
+  username                String    @unique @db.VarChar(40)
+  email                   String    @unique @db.VarChar(150)
+  senhaHash               String    @map("senha_hash") @db.VarChar(255)
+  bio                     String?
+  avatarUrl               String?   @map("avatar_url") @db.VarChar(255)
+  perfilAcesso            String    @default("usuario") @map("perfil_acesso") @db.VarChar(20)
+  dataCriacao             DateTime  @default(now()) @map("data_criacao") @db.Timestamptz(3)
+  /// EXTENSÃO: quando a lista de desejos mudou pela última vez ("Atualizada hoje").
+  listaDesejoAtualizadaEm DateTime? @map("lista_desejo_atualizada_em") @db.Timestamptz(3)
+
+  seguindo     Seguidor[]            @relation("SeguidorQueSegue")
+  seguidores   Seguidor[]            @relation("UsuarioSeguido")
+  registros    RegistroDiario[]
+  interacoes   InteracaoResenha[]
+  listas       Lista[]
+  listaDesejo  ListaDesejo[]
+  listasSalvas ListaSalva[]
+  favoritos    UsuarioJogoFavorito[]
+
+  @@map("usuario")
+}
+
+model Seguidor {
+  idSeguidor     Int      @map("id_seguidor")
+  idSeguido      Int      @map("id_seguido")
+  dataSeguimento DateTime @default(now()) @map("data_seguimento") @db.Timestamptz(3)
+
+  seguidor Usuario @relation("SeguidorQueSegue", fields: [idSeguidor], references: [id], onDelete: Cascade)
+  seguido  Usuario @relation("UsuarioSeguido", fields: [idSeguido], references: [id], onDelete: Cascade)
+
+  @@id([idSeguidor, idSeguido])
+  @@index([idSeguido])
+  @@map("seguidor")
+}
+
+// -----------------------------------------------------------------------------
+// Catálogo: jogos, plataformas, gêneros e tags
+// -----------------------------------------------------------------------------
+
+model Jogo {
+  id              Int      @id @default(autoincrement()) @map("id_jogo")
+  /// ID do jogo no catálogo externo (aqui, o appId da Steam).
+  apiExternaId    String   @unique @map("api_externa_id") @db.VarChar(50)
+  titulo          String   @db.VarChar(180)
+  sinopse         String?
+  anoLancamento   Int?     @map("ano_lancamento")
+  desenvolvedora  String?  @db.VarChar(120)
+  /// EXTENSÃO: publicadora exibida nos detalhes do jogo.
+  publicadora     String?  @db.VarChar(120)
+  capaUrl         String?  @map("capa_url") @db.VarChar(255)
+  bannerUrl       String?  @map("banner_url") @db.VarChar(255)
+  tempoMedioHoras Decimal? @map("tempo_medio_horas") @db.Decimal(5, 1)
+  /// Média da comunidade importada do catálogo externo (linha de base).
+  notaMediaGeral  Decimal? @map("nota_media_geral") @db.Decimal(2, 1)
+  /// EXTENSÃO: nº de avaliações da linha de base do catálogo externo.
+  totalAvaliacoes Int      @default(0) @map("total_avaliacoes")
+  /// EXTENSÃO: registros semanais da linha de base ("Em alta na comunidade").
+  registrosSemana Int      @default(0) @map("registros_semana")
+
+  plataformas JogoPlataforma[]
+  generos     JogoGenero[]
+  registros   RegistroDiario[]
+  listas      ListaJogo[]
+  desejos     ListaDesejo[]
+  favoritos   UsuarioJogoFavorito[]
+
+  @@map("jogo")
+}
+
+model Plataforma {
+  id         Int     @id @default(autoincrement()) @map("id_plataforma")
+  nome       String  @unique @db.VarChar(60)
+  fabricante String? @db.VarChar(60)
+
+  jogos     JogoPlataforma[]
+  registros RegistroDiario[]
+
+  @@map("plataforma")
+}
+
+model Genero {
+  id   Int    @id @default(autoincrement()) @map("id_genero")
+  nome String @unique @db.VarChar(60)
+
+  jogos JogoGenero[]
+
+  @@map("genero")
+}
+
+/// Mantida por fidelidade ao DER (ainda não exposta pelo app).
+model Tag {
+  id   Int    @id @default(autoincrement()) @map("id_tag")
+  nome String @unique @db.VarChar(40)
+
+  registros RegistroTag[]
+
+  @@map("tag")
+}
+
+model JogoPlataforma {
+  idJogo       Int @map("id_jogo")
+  idPlataforma Int @map("id_plataforma")
+  /// EXTENSÃO: ordem da plataforma no jogo (1 = plataforma principal).
+  ordem        Int
+
+  jogo       Jogo       @relation(fields: [idJogo], references: [id], onDelete: Cascade)
+  plataforma Plataforma @relation(fields: [idPlataforma], references: [id], onDelete: Cascade)
+
+  @@id([idJogo, idPlataforma])
+  @@index([idPlataforma])
+  @@map("jogo_plataforma")
+}
+
+model JogoGenero {
+  idJogo   Int @map("id_jogo")
+  idGenero Int @map("id_genero")
+  /// EXTENSÃO: ordem do gênero no jogo (1 = gênero principal).
+  ordem    Int
+
+  jogo   Jogo   @relation(fields: [idJogo], references: [id], onDelete: Cascade)
+  genero Genero @relation(fields: [idGenero], references: [id], onDelete: Cascade)
+
+  @@id([idJogo, idGenero])
+  @@index([idGenero])
+  @@map("jogo_genero")
+}
+
+// -----------------------------------------------------------------------------
+// Diário (registro de um usuário sobre um jogo) e interações
+// -----------------------------------------------------------------------------
+
+model RegistroDiario {
+  id                 Int       @id @default(autoincrement()) @map("id_registro")
+  idUsuario          Int       @map("id_usuario")
+  idJogo             Int       @map("id_jogo")
+  idPlataformaJogada Int?      @map("id_plataforma_jogada")
+  /// 'jogando' | 'zerado' | 'abandonado' | 'quero_jogar' (CHECK na migration).
+  status             String    @db.VarChar(20)
+  /// 0.5 a 5, de meia em meia (CHECK na migration). NULL = sem nota.
+  nota               Decimal?  @db.Decimal(2, 1)
+  resenha            String    @default("")
+  contemSpoilers     Boolean   @default(false) @map("contem_spoilers")
+  dataConclusao      DateTime? @map("data_conclusao") @db.Timestamptz(3)
+  dataRegistro       DateTime  @default(now()) @map("data_registro") @db.Timestamptz(3)
+  /// EXTENSÃO: data de início (status "Jogando").
+  dataInicio         DateTime? @map("data_inicio") @db.Timestamptz(3)
+  /// EXTENSÃO: horas jogadas.
+  horasJogadas       Decimal?  @map("horas_jogadas") @db.Decimal(6, 1)
+  /// EXTENSÃO: "Compartilhar no feed".
+  compartilhadoFeed  Boolean   @default(true) @map("compartilhado_feed")
+  /// EXTENSÃO: última alteração (ordena o feed).
+  dataAtualizacao    DateTime  @default(now()) @map("data_atualizacao") @db.Timestamptz(3)
+  /// EXTENSÃO: curtidas "de base" vindas dos dados de exemplo (como a linha de
+  /// base do catálogo em jogo). O total exibido = curtidas_base + curtidas reais.
+  curtidasBase       Int       @default(0) @map("curtidas_base")
+
+  usuario         Usuario            @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+  jogo            Jogo               @relation(fields: [idJogo], references: [id], onDelete: Restrict)
+  plataformaJogada Plataforma?       @relation(fields: [idPlataformaJogada], references: [id], onDelete: SetNull)
+  tags            RegistroTag[]
+  interacoes      InteracaoResenha[]
+
+  /// Um registro por usuário por jogo (salvar de novo atualiza o existente).
+  @@unique([idUsuario, idJogo])
+  @@index([idJogo])
+  @@index([dataAtualizacao])
+  @@map("registro_diario")
+}
+
+model RegistroTag {
+  idRegistro Int @map("id_registro")
+  idTag      Int @map("id_tag")
+
+  registro RegistroDiario @relation(fields: [idRegistro], references: [id], onDelete: Cascade)
+  tag      Tag            @relation(fields: [idTag], references: [id], onDelete: Cascade)
+
+  @@id([idRegistro, idTag])
+  @@index([idTag])
+  @@map("registro_tag")
+}
+
+model InteracaoResenha {
+  id              Int      @id @default(autoincrement()) @map("id_interacao")
+  idRegistro      Int      @map("id_registro")
+  idUsuario       Int      @map("id_usuario")
+  /// 'curtida' | 'comentario' (CHECK na migration).
+  tipo            String   @db.VarChar(15)
+  textoComentario String?  @map("texto_comentario")
+  dataInteracao   DateTime @default(now()) @map("data_interacao") @db.Timestamptz(3)
+
+  registro RegistroDiario @relation(fields: [idRegistro], references: [id], onDelete: Cascade)
+  usuario  Usuario        @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+
+  /// No máximo UMA curtida por usuário em cada registro (índice único parcial).
+  @@unique([idRegistro, idUsuario], map: "interacao_resenha_curtida_unica", where: raw("tipo = 'curtida'"))
+  @@index([idRegistro, tipo])
+  @@index([idUsuario])
+  @@map("interacao_resenha")
+}
+
+// -----------------------------------------------------------------------------
+// Listas personalizadas
+// -----------------------------------------------------------------------------
+
+model Lista {
+  id              Int      @id @default(autoincrement()) @map("id_lista")
+  idUsuario       Int      @map("id_usuario")
+  titulo          String   @db.VarChar(120)
+  descricao       String   @default("")
+  publica         Boolean  @default(true)
+  dataCriacao     DateTime @default(now()) @map("data_criacao") @db.Timestamptz(3)
+  /// EXTENSÃO: última alteração (ordena as listas).
+  dataAtualizacao DateTime @default(now()) @map("data_atualizacao") @db.Timestamptz(3)
+
+  usuario Usuario      @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+  jogos   ListaJogo[]
+  salvas  ListaSalva[]
+
+  @@index([idUsuario])
+  @@index([dataAtualizacao])
+  @@map("lista")
+}
+
+model ListaJogo {
+  idLista    Int     @map("id_lista")
+  idJogo     Int     @map("id_jogo")
+  ordem      Int
+  observacao String? @db.VarChar(255)
+
+  lista Lista @relation(fields: [idLista], references: [id], onDelete: Cascade)
+  jogo  Jogo  @relation(fields: [idJogo], references: [id], onDelete: Cascade)
+
+  @@id([idLista, idJogo])
+  @@index([idJogo])
+  @@map("lista_jogo")
+}
+
+// -----------------------------------------------------------------------------
+// EXTENSÕES (funcionalidades do app que não estavam no DER original)
+// -----------------------------------------------------------------------------
+
+/// Lista de desejos ("Quero jogar") do usuário.
+model ListaDesejo {
+  idUsuario  Int      @map("id_usuario")
+  idJogo     Int      @map("id_jogo")
+  dataAdicao DateTime @default(now()) @map("data_adicao") @db.Timestamptz(3)
+
+  usuario Usuario @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+  jogo    Jogo    @relation(fields: [idJogo], references: [id], onDelete: Cascade)
+
+  @@id([idUsuario, idJogo])
+  @@index([idJogo])
+  @@map("lista_desejo")
+}
+
+/// Listas de OUTRAS pessoas salvas pelo usuário (aba "Salvas").
+model ListaSalva {
+  idUsuario       Int      @map("id_usuario")
+  idLista         Int      @map("id_lista")
+  dataSalvamento  DateTime @default(now()) @map("data_salvamento") @db.Timestamptz(3)
+
+  usuario Usuario @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+  lista   Lista   @relation(fields: [idLista], references: [id], onDelete: Cascade)
+
+  @@id([idUsuario, idLista])
+  @@index([idLista])
+  @@map("lista_salva")
+}
+
+/// Até 4 jogos favoritos do perfil, em ordem. Substitui a coluna
+/// registro_diario.favorito do DER: o favorito não precisa estar no diário.
+model UsuarioJogoFavorito {
+  idUsuario Int @map("id_usuario")
+  idJogo    Int @map("id_jogo")
+  /// 1 a 4 (CHECK na migration).
+  posicao   Int
+
+  usuario Usuario @relation(fields: [idUsuario], references: [id], onDelete: Cascade)
+  jogo    Jogo    @relation(fields: [idJogo], references: [id], onDelete: Cascade)
+
+  @@id([idUsuario, idJogo])
+  @@unique([idUsuario, posicao])
+  @@index([idJogo])
+  @@map("usuario_jogo_favorito")
+}
