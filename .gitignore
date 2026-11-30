@@ -6,5 +6,14 @@ expo-env.d.ts
 *.log
 .DS_Store
 .env*.local
+/.env
 /ios
 /android
+
+# server (API do GameDex)
+server/node_modules/
+server/.env
+server/.pgdata/
+server/src/generated/
+server/dist/
+server/.vitest
