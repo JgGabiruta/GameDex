@@ -1,30 +1,45 @@
 /**
  * GameDexContext.tsx — Estado global do GameDex (React Context API).
  *
+ * O contexto é o CLIENTE da API REST do GameDex (server/, Node + Express +
+ * Prisma + PostgreSQL). As telas continuam falando só com ele; quem conversa
+ * com o servidor é a camada src/services (axios + token JWT no SecureStore).
+ *
  * Responsabilidades:
- *  - Autenticação mockada: entrar com e-mail OU nome de usuário, criar conta,
- *    login social simulado (Google/Apple), "esqueci minha senha" e sair.
- *  - Catálogo de jogos e usuários (mock).
+ *  - Autenticação real: entrar com e-mail OU nome de usuário, criar conta,
+ *    login social simulado pelo servidor (Google/Apple), "esqueci minha
+ *    senha" e sair. O token JWT fica no SecureStore e a sessão é RESTAURADA
+ *    ao abrir o app (`isRestoringSession`). Um 401 em qualquer chamada
+ *    (token expirado/inválido) encerra a sessão e volta para o Login.
+ *  - Carregar do servidor, em paralelo, tudo o que as telas exibem: catálogo
+ *    de jogos, usuários, diário (registros visíveis), listas, wishlist,
+ *    listas salvas e curtidas. `refresh()` recarrega tudo (puxar para atualizar).
  *  - Diário: registros com status (Jogando, Concluído/Zerado, Abandonado,
  *    Quero Jogar), nota de 0.5 a 5 estrelas, resenha, plataforma, horas
  *    jogadas, datas e "Compartilhar no feed".
- *  - Social: feed "Seguindo" / "Para você" e curtidas nas atividades.
+ *  - Social: feed "Seguindo" / "Para você", curtidas e seguir pessoas.
  *  - Lista de desejos ("Quero jogar") e listas personalizadas, incluindo
  *    listas de outras pessoas salvas pelo usuário.
  *
  * Arquitetura:
  *  - Toda mudança de estado passa por um REDUCER puro (`gameDexReducer`).
- *  - As funções públicas (saveDiaryEntry, toggleWishlist, ...) VALIDAM a
- *    entrada, montam a entidade completa e despacham uma ação. Elas devolvem
- *    um `ActionResult` ({ ok, data } | { ok, error }) em vez de lançar erros,
- *    para a UI exibir a mensagem num Alert.
+ *  - As ações públicas (saveDiaryEntry, toggleWishlist, ...) são ASSÍNCRONAS:
+ *      1. validam a entrada localmente (resposta instantânea, sem rede);
+ *      2. chamam a API;
+ *      3. despacham a entidade DEVOLVIDA PELO SERVIDOR (ids, datas e médias
+ *         oficiais). Se a API falhar, nada muda no estado local.
+ *    Elas devolvem `Promise<ActionResult>` ({ ok, data } | { ok, error }) em
+ *    vez de lançar erros, para a UI exibir a mensagem num Alert. As mensagens
+ *    de erro do servidor já vêm em português (as mesmas regras daqui).
+ *  - Única ação OTIMISTA: curtir (o coração muda na hora e volta se falhar).
  *  - O estado mais recente fica também em `stateRef`. Assim as funções são
- *    ESTÁVEIS (não mudam a cada render) e sempre leem o estado atualizado,
- *    mesmo quando chamadas em sequência no mesmo evento.
- *  - Dados "do usuário" (wishlist, listas salvas, curtidas) ficam indexados
- *    por userId, então uma conta nova começa vazia e não herda dados do demo.
+ *    ESTÁVEIS (não mudam a cada render) e sempre leem o estado atualizado.
+ *  - `sessionEpochRef` conta as sessões: a resposta de uma chamada iniciada
+ *    antes de sair/entrar de novo é descartada, para não "vazar" dados de
+ *    uma conta para outra.
  *
- * Regras de sincronização Diário ↔ Wishlist (estilo Letterboxd):
+ * Regras de sincronização Diário ↔ Wishlist (estilo Letterboxd) — aplicadas
+ * pelo SERVIDOR, numa única transação; o app só recebe a wishlist atualizada:
  *  1. Registrar (ou mudar o status para) "Quero Jogar" → entra na wishlist.
  *  2. Registrar (ou mudar o status para) Jogando/Concluído/Abandonado
  *     → sai da wishlist. Editar outros campos sem mudar o status não mexe nela.
@@ -34,37 +49,27 @@
  *
  * A wishlist também é exposta como uma lista VIRTUAL (id `WISHLIST_LIST_ID`,
  * título "Quero jogar", privada) para aparecer na aba Listas junto das
- * listas personalizadas, como no protótipo.
- *
- * Persistência: os dados vivem apenas em memória. Numa próxima etapa basta
- * salvar `state` no AsyncStorage ou trocar os mocks por uma API — a interface
- * pública do contexto não muda.
+ * listas personalizadas, como no protótipo. Ela é um conceito só do app: as
+ * ações com esse id viram chamadas a /me/wishlist.
  */
 import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
   type ReactNode,
 } from 'react';
 
-import {
-  DEMO_USER_ID,
-  MOCK_DIARY_ENTRIES,
-  MOCK_GAMES,
-  MOCK_LISTS,
-  MOCK_PASSWORDS,
-  MOCK_SAVED_LIST_IDS,
-  MOCK_USERS,
-  MOCK_WISHLIST,
-} from '../data/mocks';
+import { api, ApiError, clearToken, getErrorMessage, getToken, http, saveToken } from '../services';
 import {
   GAME_STATUSES,
   PLATFORMS,
   WISHLIST_LIST_ID,
   type ActionResult,
+  type AuthResponse,
   type DiaryEntry,
   type DiaryEntryChanges,
   type DiaryEntryInput,
@@ -72,14 +77,12 @@ import {
   type GameList,
   type GameListChanges,
   type GameListInput,
-  type GameStatus,
   type ProfileChanges,
   type SignUpInput,
   type SocialProvider,
   type User,
-  type WishlistItem,
+  type Wishlist,
 } from '../types';
-import { normalizeRating } from '../utils/rating';
 
 // ===========================================================================
 // 1. CONSTANTES E HELPERS
@@ -92,16 +95,11 @@ export const MAX_BIO_LENGTH = 160;
 export const MAX_FAVORITE_GAMES = 4;
 export const MAX_HOURS_PLAYED = 10000;
 export const MIN_PASSWORD_LENGTH = 6;
-/** Atraso artificial das ações de "rede", para a UI mostrar loading. */
-const FAKE_NETWORK_DELAY_MS = 800;
+
+/** Resposta que chegou depois de a sessão mudar (saiu/entrou com outra conta). */
+const SESSION_CHANGED_MESSAGE = 'Sua sessão mudou. Tente novamente.';
 
 const nowISO = () => new Date().toISOString();
-
-/** IDs únicos o suficiente para dados locais (ex.: "d-lq2x9k-4f8a"). */
-const createId = (prefix: string) =>
-  `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-
-const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const ok = <T,>(data: T): ActionResult<T> => ({ ok: true, data });
 const fail = <T = never,>(error: string): ActionResult<T> => ({ ok: false, error });
@@ -120,50 +118,8 @@ const USERNAME_REGEX = /^[a-z0-9._]{3,20}$/;
 const isValidISODate = (value: string) => !Number.isNaN(Date.parse(value));
 
 // ---------------------------------------------------------------------------
-// Regras do diário
+// Validações locais (feedback instantâneo; o servidor valida de novo)
 // ---------------------------------------------------------------------------
-
-/**
- * Aplica alterações sobre um registro do diário. Regras:
- *  - "Quero Jogar" nunca tem nota (rating vira null).
- *  - A nota é normalizada para 0.5–5 (de meia em meia) ou null.
- *  - Resenha salva sem espaços nas pontas; horas arredondadas em 1 casa.
- *  - Convenção dos campos: `undefined` mantém o valor, `null` limpa.
- *  - Ao virar "Jogando" sem data de início, preenche `startedAt` com agora;
- *    ao virar "Concluído" sem data de término, preenche `finishedAt`.
- */
-function applyDiaryChanges(base: DiaryEntry, changes: DiaryEntryChanges, now: string): DiaryEntry {
-  const status = changes.status ?? base.status;
-
-  let rating = changes.rating !== undefined ? normalizeRating(changes.rating) : base.rating;
-  if (status === 'quero_jogar') rating = null;
-
-  const hoursPlayed =
-    changes.hoursPlayed !== undefined
-      ? changes.hoursPlayed === null
-        ? null
-        : Math.round(changes.hoursPlayed * 10) / 10
-      : base.hoursPlayed;
-
-  let startedAt = changes.startedAt !== undefined ? changes.startedAt : base.startedAt;
-  let finishedAt = changes.finishedAt !== undefined ? changes.finishedAt : base.finishedAt;
-  if (status === 'jogando' && startedAt === null && changes.startedAt === undefined) startedAt = now;
-  if (status === 'zerado' && finishedAt === null && changes.finishedAt === undefined) finishedAt = now;
-
-  return {
-    ...base,
-    status,
-    rating,
-    review: changes.review !== undefined ? changes.review.trim() : base.review,
-    platform: changes.platform ?? base.platform,
-    hoursPlayed,
-    sharedToFeed: changes.sharedToFeed ?? base.sharedToFeed,
-    containsSpoilers: changes.containsSpoilers ?? base.containsSpoilers,
-    startedAt,
-    finishedAt,
-    updatedAt: now,
-  };
-}
 
 /** Valida os campos de criação/edição de um registro. `null` = tudo certo. */
 function validateDiaryChanges(game: Game, changes: DiaryEntryChanges): string | null {
@@ -220,65 +176,69 @@ function validateListTitle(title: string): ActionResult<string> {
 // 2. ESTADO E REDUCER
 // ===========================================================================
 
-/** Wishlist de um usuário + quando foi alterada ("Atualizada hoje"). */
-interface WishlistState {
-  /** Do item mais recente para o mais antigo. */
-  items: WishlistItem[];
-  updatedAt: string;
-}
+const EMPTY_WISHLIST: Wishlist = { items: [], updatedAt: '' };
 
-const EMPTY_WISHLIST: WishlistState = { items: [], updatedAt: '' };
+/**
+ * Tudo o que vem do servidor ao entrar (ou no `refresh`). Os dados "do
+ * usuário" (wishlist, salvas, curtidas) são SEMPRE do usuário logado — o
+ * servidor só devolve os da conta do token.
+ */
+interface SessionData {
+  currentUser: User;
+  users: User[];
+  games: Game[];
+  diaryEntries: DiaryEntry[];
+  lists: GameList[];
+  wishlist: Wishlist;
+  savedListIds: string[];
+  likedEntryIds: string[];
+}
 
 export interface GameDexState {
   /** `null` = ninguém logado → a navegação mostra a tela de Login. */
   currentUserId: string | null;
   users: User[];
-  /** userId → senha (só para simular o login; nunca faça isso num app real). */
-  passwords: Record<string, string>;
   games: Game[];
+  /** Registros visíveis ao usuário: compartilhados no feed + os próprios. */
   diaryEntries: DiaryEntry[];
+  /** Listas visíveis: públicas + as próprias. */
   lists: GameList[];
-  /** userId → wishlist. */
-  wishlists: Record<string, WishlistState>;
-  /** userId → ids das listas de outras pessoas salvas. */
-  savedListIds: Record<string, string[]>;
-  /** userId → ids dos registros (atividades do feed) que a pessoa curtiu. */
-  likedEntryIds: Record<string, string[]>;
+  /** Wishlist do usuário logado. */
+  wishlist: Wishlist;
+  /** Ids das listas de outras pessoas salvas pelo usuário logado. */
+  savedListIds: string[];
+  /** Ids dos registros (atividades do feed) que o usuário logado curtiu. */
+  likedEntryIds: string[];
 }
 
+/** Estado vazio: nada é carregado antes do login (os dados vêm da API). */
 const initialState: GameDexState = {
   currentUserId: null,
-  users: MOCK_USERS,
-  passwords: MOCK_PASSWORDS,
-  games: MOCK_GAMES,
-  diaryEntries: MOCK_DIARY_ENTRIES,
-  lists: MOCK_LISTS,
-  wishlists: {
-    [DEMO_USER_ID]: {
-      items: MOCK_WISHLIST,
-      updatedAt: MOCK_WISHLIST.reduce((max, i) => (i.addedAt > max ? i.addedAt : max), ''),
-    },
-  },
-  savedListIds: { [DEMO_USER_ID]: MOCK_SAVED_LIST_IDS },
-  likedEntryIds: { [DEMO_USER_ID]: [] },
+  users: [],
+  games: [],
+  diaryEntries: [],
+  lists: [],
+  wishlist: EMPTY_WISHLIST,
+  savedListIds: [],
+  likedEntryIds: [],
 };
 
 type GameDexAction =
-  | { type: 'SIGN_IN'; userId: string }
+  /** Entrou ou recarregou: substitui tudo pelos dados do servidor. */
+  | { type: 'LOAD_SESSION'; data: SessionData }
   | { type: 'SIGN_OUT' }
-  | { type: 'SIGN_UP'; user: User; password: string }
-  /** Cria OU substitui (pelo id) um usuário já validado. */
+  /** Cria OU substitui (pelo id) um usuário devolvido pela API. */
   | { type: 'SAVE_USER'; user: User }
-  /** Cria OU substitui (pelo id) um registro do diário já validado. */
-  | { type: 'SAVE_DIARY_ENTRY'; entry: DiaryEntry }
+  /** Cria OU substitui um registro devolvido pela API (+ a wishlist sincronizada). */
+  | { type: 'SAVE_DIARY_ENTRY'; entry: DiaryEntry; wishlist?: Wishlist }
   | { type: 'REMOVE_DIARY_ENTRY'; entryId: string }
-  | { type: 'ADD_TO_WISHLIST'; userId: string; item: WishlistItem }
-  | { type: 'REMOVE_FROM_WISHLIST'; userId: string; gameId: string; at: string }
-  /** Cria OU substitui (pelo id) uma lista já validada. */
+  /** Nova wishlist; `removedEntryId` = registro "Quero Jogar" apagado junto (regra 3). */
+  | { type: 'SET_WISHLIST'; wishlist: Wishlist; removedEntryId?: string | null }
+  /** Cria OU substitui (pelo id) uma lista devolvida pela API. */
   | { type: 'SAVE_LIST'; list: GameList }
   | { type: 'DELETE_LIST'; listId: string }
-  | { type: 'TOGGLE_ENTRY_LIKE'; userId: string; entryId: string }
-  | { type: 'TOGGLE_SAVED_LIST'; userId: string; listId: string };
+  | { type: 'SET_SAVED_LISTS'; listIds: string[] }
+  | { type: 'SET_ENTRY_LIKED'; entryId: string; liked: boolean };
 
 /** Troca um item num array pelo id, ou adiciona no início se não existir. */
 function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
@@ -287,51 +247,31 @@ function upsertById<T extends { id: string }>(items: T[], item: T): T[] {
     : [item, ...items];
 }
 
-/** Adiciona ou remove um valor de um array (toggle). */
-function toggleInArray(values: string[], value: string): string[] {
-  return values.includes(value) ? values.filter((v) => v !== value) : [...values, value];
-}
-
-/**
- * Regras 1 e 2: mantém a wishlist coerente com o novo status do registro.
- * Devolve o MESMO objeto quando nada muda, evitando renders desnecessários.
- */
-function syncWishlistWithStatus(
-  wishlist: WishlistState,
-  gameId: string,
-  status: GameStatus,
-  now: string,
-): WishlistState {
-  const inWishlist = wishlist.items.some((item) => item.gameId === gameId);
-  if (status === 'quero_jogar') {
-    return inWishlist
-      ? wishlist
-      : { items: [{ gameId, addedAt: now }, ...wishlist.items], updatedAt: now };
-  }
-  return inWishlist
-    ? { items: wishlist.items.filter((item) => item.gameId !== gameId), updatedAt: now }
-    : wishlist;
-}
-
 /**
  * Reducer PURO: estado atual + ação → próximo estado, sem efeitos colaterais
- * (datas e IDs já chegam prontos na ação). Retorna o mesmo objeto quando nada muda.
+ * (as entidades já chegam prontas da API). Retorna o mesmo objeto quando nada muda.
  */
 export function gameDexReducer(state: GameDexState, action: GameDexAction): GameDexState {
   switch (action.type) {
-    case 'SIGN_IN':
-      return { ...state, currentUserId: action.userId };
+    case 'LOAD_SESSION': {
+      const { data } = action;
+      return {
+        currentUserId: data.currentUser.id,
+        // O próprio usuário vem de /me (com e-mail); na lista geral o e-mail
+        // dos outros vem vazio por privacidade.
+        users: upsertById(data.users, data.currentUser),
+        games: data.games,
+        diaryEntries: data.diaryEntries,
+        lists: data.lists,
+        wishlist: data.wishlist,
+        savedListIds: data.savedListIds,
+        likedEntryIds: data.likedEntryIds,
+      };
+    }
 
     case 'SIGN_OUT':
-      return { ...state, currentUserId: null };
-
-    case 'SIGN_UP':
-      return {
-        ...state,
-        users: [...state.users, action.user],
-        passwords: { ...state.passwords, [action.user.id]: action.password },
-        currentUserId: action.user.id, // já entra logado após criar a conta
-      };
+      // Descarta tudo: a próxima conta não pode ver dados da anterior.
+      return initialState;
 
     case 'SAVE_USER':
       return { ...state, users: upsertById(state.users, action.user) };
@@ -340,26 +280,13 @@ export function gameDexReducer(state: GameDexState, action: GameDexAction): Game
       const { entry } = action;
       const isSameGame = (e: DiaryEntry) =>
         e.id === entry.id || (e.userId === entry.userId && e.gameId === entry.gameId);
-
       // Remove a versão antiga e qualquer duplicata do par usuário+jogo,
-      // garantindo "um registro por jogo por usuário".
-      const previous = state.diaryEntries.find(isSameGame);
+      // garantindo "um registro por jogo por usuário" também na memória.
       const others = state.diaryEntries.filter((e) => !isSameGame(e));
-
-      // Regras 1 e 2 só valem quando o registro é criado ou MUDA de status.
-      const statusChanged = !previous || previous.status !== entry.status;
-      const currentWishlist = state.wishlists[entry.userId] ?? EMPTY_WISHLIST;
-      const nextWishlist = statusChanged
-        ? syncWishlistWithStatus(currentWishlist, entry.gameId, entry.status, entry.updatedAt)
-        : currentWishlist;
-
       return {
         ...state,
         diaryEntries: [entry, ...others],
-        wishlists:
-          nextWishlist === currentWishlist
-            ? state.wishlists
-            : { ...state.wishlists, [entry.userId]: nextWishlist },
+        wishlist: action.wishlist ?? state.wishlist,
       };
     }
 
@@ -369,39 +296,14 @@ export function gameDexReducer(state: GameDexState, action: GameDexAction): Game
       return { ...state, diaryEntries };
     }
 
-    case 'ADD_TO_WISHLIST': {
-      const wishlist = state.wishlists[action.userId] ?? EMPTY_WISHLIST;
-      if (wishlist.items.some((i) => i.gameId === action.item.gameId)) return state;
+    case 'SET_WISHLIST': {
+      const { removedEntryId } = action;
       return {
         ...state,
-        wishlists: {
-          ...state.wishlists,
-          [action.userId]: {
-            items: [action.item, ...wishlist.items],
-            updatedAt: action.item.addedAt,
-          },
-        },
-      };
-    }
-
-    case 'REMOVE_FROM_WISHLIST': {
-      const wishlist = state.wishlists[action.userId] ?? EMPTY_WISHLIST;
-      const items = wishlist.items.filter((i) => i.gameId !== action.gameId);
-      // Regra 3: sair da wishlist apaga o registro "Quero Jogar" do jogo.
-      const diaryEntries = state.diaryEntries.filter(
-        (e) =>
-          !(e.userId === action.userId && e.gameId === action.gameId && e.status === 'quero_jogar'),
-      );
-      if (
-        items.length === wishlist.items.length &&
-        diaryEntries.length === state.diaryEntries.length
-      ) {
-        return state;
-      }
-      return {
-        ...state,
-        diaryEntries,
-        wishlists: { ...state.wishlists, [action.userId]: { items, updatedAt: action.at } },
+        wishlist: action.wishlist,
+        diaryEntries: removedEntryId
+          ? state.diaryEntries.filter((e) => e.id !== removedEntryId)
+          : state.diaryEntries,
       };
     }
 
@@ -411,33 +313,27 @@ export function gameDexReducer(state: GameDexState, action: GameDexAction): Game
     case 'DELETE_LIST': {
       const lists = state.lists.filter((l) => l.id !== action.listId);
       if (lists.length === state.lists.length) return state;
-      // Também some da aba "Salvas" de quem tinha salvado a lista.
-      const savedListIds = Object.fromEntries(
-        Object.entries(state.savedListIds).map(([uid, ids]) => [
-          uid,
-          ids.filter((id) => id !== action.listId),
-        ]),
-      );
-      return { ...state, lists, savedListIds };
+      // Também some da aba "Salvas" (no servidor a exclusão é em cascata).
+      return {
+        ...state,
+        lists,
+        savedListIds: state.savedListIds.filter((id) => id !== action.listId),
+      };
     }
 
-    case 'TOGGLE_ENTRY_LIKE':
-      return {
-        ...state,
-        likedEntryIds: {
-          ...state.likedEntryIds,
-          [action.userId]: toggleInArray(state.likedEntryIds[action.userId] ?? [], action.entryId),
-        },
-      };
+    case 'SET_SAVED_LISTS':
+      return { ...state, savedListIds: action.listIds };
 
-    case 'TOGGLE_SAVED_LIST':
+    case 'SET_ENTRY_LIKED': {
+      const isLiked = state.likedEntryIds.includes(action.entryId);
+      if (isLiked === action.liked) return state;
       return {
         ...state,
-        savedListIds: {
-          ...state.savedListIds,
-          [action.userId]: toggleInArray(state.savedListIds[action.userId] ?? [], action.listId),
-        },
+        likedEntryIds: action.liked
+          ? [...state.likedEntryIds, action.entryId]
+          : state.likedEntryIds.filter((id) => id !== action.entryId),
       };
+    }
 
     default: {
       // Se uma nova ação for criada e não tratada, o TypeScript acusa aqui.
@@ -445,6 +341,25 @@ export function gameDexReducer(state: GameDexState, action: GameDexAction): Game
       return exhaustiveCheck;
     }
   }
+}
+
+/**
+ * Busca do servidor, EM PARALELO, tudo o que o app precisa para a sessão.
+ * Se qualquer chamada falhar, a promessa rejeita com um `ApiError`.
+ */
+async function fetchSessionData(): Promise<SessionData> {
+  const [currentUser, users, games, diaryEntries, lists, wishlist, savedListIds, likedEntryIds] =
+    await Promise.all([
+      api.me.get(),
+      api.users.list(),
+      api.games.list(),
+      api.diary.list(),
+      api.lists.list(),
+      api.me.getWishlist(),
+      api.me.getSavedLists(),
+      api.me.getLikedEntries(),
+    ]);
+  return { currentUser, users, games, diaryEntries, lists, wishlist, savedListIds, likedEntryIds };
 }
 
 // ===========================================================================
@@ -471,22 +386,39 @@ export interface GameDexContextValue {
   // ---- Autenticação ----
   currentUser: User | null;
   isAuthenticated: boolean;
-  /** `true` enquanto uma ação de "rede" (login, cadastro...) está em andamento. */
+  /**
+   * `true` ao abrir o app, enquanto o token salvo é conferido e os dados
+   * carregados. A navegação mostra só o fundo escuro nesse tempo, para não
+   * "piscar" a tela de Login de quem já estava logado.
+   */
+  isRestoringSession: boolean;
+  /**
+   * Erro ao restaurar a sessão salva (servidor fora do ar, sem rede, 5xx...).
+   * O token continua salvo; o Login mostra a mensagem e um "Tentar novamente".
+   * `null` se não houve erro (ou se o token era inválido: aí é só logar de novo).
+   */
+  restoreError: string | null;
+  /** Tenta de novo restaurar a sessão com o token salvo (depois de um `restoreError`). */
+  retryRestore: () => Promise<void>;
+  /** `true` enquanto uma ação de autenticação (login, cadastro...) está em andamento. */
   isAuthenticating: boolean;
   /** Entra com e-mail OU nome de usuário (com ou sem "@"). */
   signIn: (identifier: string, password: string) => Promise<ActionResult<User>>;
   /** Cria a conta e já entra logado. */
   signUp: (input: SignUpInput) => Promise<ActionResult<User>>;
-  /** Login social SIMULADO: entra com a conta de demonstração. */
+  /** Login social SIMULADO pelo servidor: entra com a conta de demonstração. */
   signInWithProvider: (provider: SocialProvider) => Promise<ActionResult<User>>;
-  /** "Esqueci minha senha" simulado. `data` = e-mail para onde o link "foi". */
+  /** "Esqueci minha senha" simulado. `data` = e-mail (mascarado) para onde o link "foi". */
   requestPasswordReset: (identifier: string) => Promise<ActionResult<string>>;
+  /** Apaga o token salvo e limpa todos os dados da memória. */
   signOut: () => void;
+  /** Recarrega do servidor todos os dados da sessão (puxar para atualizar). */
+  refresh: () => Promise<ActionResult>;
 
   // ---- Perfil ----
-  updateProfile: (changes: ProfileChanges) => ActionResult<User>;
+  updateProfile: (changes: ProfileChanges) => Promise<ActionResult<User>>;
   /** Define os até 4 "Jogos favoritos" do perfil (na ordem do array). */
-  setFavoriteGames: (gameIds: string[]) => ActionResult<User>;
+  setFavoriteGames: (gameIds: string[]) => Promise<ActionResult<User>>;
 
   // ---- Dados brutos ----
   games: Game[];
@@ -545,39 +477,46 @@ export interface GameDexContextValue {
 
   // ---- Social ----
   isEntryLiked: (entryId: string) => boolean;
-  /** Total de curtidas exibido (mock + a curtida do usuário logado). */
+  /** Total de curtidas exibido (curtidas dos outros + a do usuário logado). */
   getEntryLikes: (entry: DiaryEntry) => number;
-  /** Curte/descurte uma atividade. `data` = curtida depois da ação? */
-  toggleEntryLike: (entryId: string) => ActionResult<boolean>;
+  /** Curte/descurte uma atividade (otimista). `data` = curtida depois da ação? */
+  toggleEntryLike: (entryId: string) => Promise<ActionResult<boolean>>;
+  /** O usuário logado segue essa pessoa? */
+  isFollowing: (userId: string) => boolean;
+  /** Segue/deixa de seguir uma pessoa. `data` = seguindo depois da ação? */
+  toggleFollow: (userId: string) => Promise<ActionResult<boolean>>;
 
   // ---- Diário ----
   /**
    * Cria o registro do jogo ou, se o usuário já tiver um para esse jogo,
    * ATUALIZA o existente (mesclando os campos enviados). Usado pelo modal
-   * "Registrar jogo".
+   * "Registrar jogo". A wishlist volta sincronizada do servidor.
    */
-  saveDiaryEntry: (input: DiaryEntryInput) => ActionResult<DiaryEntry>;
+  saveDiaryEntry: (input: DiaryEntryInput) => Promise<ActionResult<DiaryEntry>>;
   /** Atualiza parcialmente um registro existente (ex.: só as horas). */
-  updateDiaryEntry: (entryId: string, changes: DiaryEntryChanges) => ActionResult<DiaryEntry>;
-  removeDiaryEntry: (entryId: string) => ActionResult;
+  updateDiaryEntry: (
+    entryId: string,
+    changes: DiaryEntryChanges,
+  ) => Promise<ActionResult<DiaryEntry>>;
+  removeDiaryEntry: (entryId: string) => Promise<ActionResult>;
 
   // ---- Wishlist ----
-  addToWishlist: (gameId: string) => ActionResult;
-  removeFromWishlist: (gameId: string) => ActionResult;
+  addToWishlist: (gameId: string) => Promise<ActionResult>;
+  removeFromWishlist: (gameId: string) => Promise<ActionResult>;
   /** Alterna o jogo na wishlist. `data` = está na wishlist depois da ação? */
-  toggleWishlist: (gameId: string) => ActionResult<boolean>;
+  toggleWishlist: (gameId: string) => Promise<ActionResult<boolean>>;
 
   // ---- Listas ----
-  createList: (input: GameListInput) => ActionResult<GameList>;
-  updateList: (listId: string, changes: GameListChanges) => ActionResult<GameList>;
-  deleteList: (listId: string) => ActionResult;
+  createList: (input: GameListInput) => Promise<ActionResult<GameList>>;
+  updateList: (listId: string, changes: GameListChanges) => Promise<ActionResult<GameList>>;
+  deleteList: (listId: string) => Promise<ActionResult>;
   /** Com `WISHLIST_LIST_ID`, equivale a `addToWishlist`. */
-  addGameToList: (listId: string, gameId: string) => ActionResult;
+  addGameToList: (listId: string, gameId: string) => Promise<ActionResult>;
   /** Com `WISHLIST_LIST_ID`, equivale a `removeFromWishlist`. */
-  removeGameFromList: (listId: string, gameId: string) => ActionResult;
+  removeGameFromList: (listId: string, gameId: string) => Promise<ActionResult>;
   isListSaved: (listId: string) => boolean;
   /** Salva/remove dos "Salvas" uma lista de OUTRA pessoa. `data` = salva depois? */
-  toggleSavedList: (listId: string) => ActionResult<boolean>;
+  toggleSavedList: (listId: string) => Promise<ActionResult<boolean>>;
 }
 
 const GameDexContext = createContext<GameDexContextValue | null>(null);
@@ -590,12 +529,33 @@ GameDexContext.displayName = 'GameDexContext';
 export function GameDexProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<GameDexState>(initialState);
   const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [isRestoringSession, setIsRestoringSession] = useState(true);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  /** Evita setState depois que o Provider foi desmontado. */
+  const mountedRef = useRef(true);
+  /** Número da última tentativa de restaurar a sessão (só a mais recente atualiza a tela). */
+  const restoreRunRef = useRef(0);
 
   /**
    * Cópia sempre atualizada do estado. Só é escrita por `dispatch`, que é o
    * ÚNICO caminho para alterar o estado — então ref e state nunca divergem.
    */
   const stateRef = useRef(state);
+
+  /**
+   * Número da sessão atual. Muda ao entrar e ao sair; uma resposta que chega
+   * com o número antigo pertence a outra sessão e é ignorada.
+   */
+  const sessionEpochRef = useRef(0);
+
+  /** Registros com curtida a caminho do servidor (evita toques repetidos). */
+  const pendingLikesRef = useRef(new Set<string>());
+
+  /**
+   * Registros curtidos/descurtidos desde o início do último `refresh`: o valor
+   * local deles vale mais que o snapshot (que pode ter sido lido antes).
+   */
+  const touchedLikesRef = useRef(new Set<string>());
 
   /**
    * Calcula o próximo estado com o reducer, atualiza a ref imediatamente
@@ -608,6 +568,25 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
     setState(next);
   }, []);
 
+  /**
+   * Executa uma chamada à API e converte o resultado em `ActionResult`:
+   * exceções viram `fail(mensagem em português)` e respostas que chegam
+   * depois de a sessão mudar são descartadas.
+   */
+  const callApi = useCallback(
+    async <T,>(task: () => Promise<T>): Promise<ActionResult<T>> => {
+      const epoch = sessionEpochRef.current;
+      try {
+        const data = await task();
+        if (epoch !== sessionEpochRef.current) return fail<T>(SESSION_CHANGED_MESSAGE);
+        return ok(data);
+      } catch (error) {
+        return fail<T>(getErrorMessage(error));
+      }
+    },
+    [],
+  );
+
   /** Executa uma ação assíncrona marcando `isAuthenticating` durante ela. */
   const withLoading = useCallback(async <T,>(task: () => Promise<T>): Promise<T> => {
     setIsAuthenticating(true);
@@ -618,14 +597,107 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  /** Encontra um usuário por e-mail ou @usuário (sem diferenciar maiúsculas). */
-  const findUserByIdentifier = useCallback((identifier: string): User | undefined => {
-    const id = identifier.trim().toLowerCase().replace(/^@/, '');
-    if (!id) return undefined;
-    return stateRef.current.users.find(
-      (u) => u.email.toLowerCase() === id || u.username.toLowerCase() === id,
-    );
-  }, []);
+  // -------------------------------------------------------------------------
+  // Sessão
+  // -------------------------------------------------------------------------
+
+  /** Encerra a sessão: novo "número", apaga o token e limpa a memória. */
+  const endSession = useCallback(() => {
+    sessionEpochRef.current += 1;
+    pendingLikesRef.current.clear();
+    touchedLikesRef.current.clear();
+    setRestoreError(null);
+    void clearToken();
+    dispatch({ type: 'SIGN_OUT' });
+  }, [dispatch]);
+
+  /**
+   * Abre uma sessão com o token recebido: salva no SecureStore, carrega os
+   * dados e só então marca o usuário como logado (a navegação troca de tela).
+   */
+  const startSession = useCallback(
+    async (token: string): Promise<ActionResult<User>> => {
+      await saveToken(token);
+      setRestoreError(null);
+      sessionEpochRef.current += 1;
+      const epoch = sessionEpochRef.current;
+      try {
+        const data = await fetchSessionData();
+        if (epoch !== sessionEpochRef.current) return fail(SESSION_CHANGED_MESSAGE);
+        dispatch({ type: 'LOAD_SESSION', data });
+        return ok(data.currentUser);
+      } catch (error) {
+        // Logou mas não conseguiu carregar: não deixa um token "meio usado".
+        if (epoch === sessionEpochRef.current) await clearToken();
+        return fail(getErrorMessage(error));
+      }
+    },
+    [dispatch],
+  );
+
+  /** Fluxo comum de login/cadastro: chama a API e abre a sessão com o token. */
+  const authenticate = useCallback(
+    (request: () => Promise<AuthResponse>): Promise<ActionResult<User>> =>
+      withLoading(async () => {
+        try {
+          const { token } = await request();
+          return await startSession(token);
+        } catch (error) {
+          return fail<User>(getErrorMessage(error));
+        }
+      }),
+    [startSession, withLoading],
+  );
+
+  /**
+   * Há um token salvo? Então tenta restaurar a sessão. Chamada ao abrir o app
+   * e pelo "Tentar novamente" do Login (`retryRestore`).
+   *  - Token inválido (401): o aviso de 401 (abaixo) já limpou a sessão → Login.
+   *  - Servidor fora do ar, sem rede, 5xx...: mantém o token e expõe
+   *    `restoreError` para o Login mostrar o motivo e permitir tentar de novo.
+   */
+  const restoreSession = useCallback(async () => {
+    const run = ++restoreRunRef.current;
+    const isLatest = () => mountedRef.current && run === restoreRunRef.current;
+    setRestoreError(null);
+    try {
+      const token = await getToken();
+      if (!token) return;
+      sessionEpochRef.current += 1;
+      const epoch = sessionEpochRef.current;
+      try {
+        const data = await fetchSessionData();
+        if (isLatest() && epoch === sessionEpochRef.current) {
+          dispatch({ type: 'LOAD_SESSION', data });
+        }
+      } catch (error) {
+        // Sessão mudou nesse meio-tempo (login manual, 401...): ignora.
+        if (!isLatest() || epoch !== sessionEpochRef.current) return;
+        if (!(error instanceof ApiError && error.status === 401)) {
+          setRestoreError(getErrorMessage(error));
+        }
+      }
+    } catch {
+      // Falha ao ler o token do aparelho: segue para o Login normalmente.
+    } finally {
+      if (isLatest()) setIsRestoringSession(false);
+    }
+  }, [dispatch]);
+
+  // Ao abrir o app: tenta restaurar a sessão salva.
+  useEffect(() => {
+    mountedRef.current = true;
+    void restoreSession();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [restoreSession]);
+
+  // Qualquer 401 numa chamada autenticada = sessão expirada → volta ao Login.
+  useEffect(() => {
+    http.onUnauthorized(endSession);
+    return () => http.onUnauthorized(null);
+  }, [endSession]);
 
   // -------------------------------------------------------------------------
   // Autenticação
@@ -636,17 +708,9 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       if (!identifier.trim() || !password) {
         return Promise.resolve(fail('Preencha e-mail/usuário e senha.'));
       }
-      return withLoading(async () => {
-        await wait(FAKE_NETWORK_DELAY_MS); // simula a latência de uma API
-        const user = findUserByIdentifier(identifier);
-        if (!user || stateRef.current.passwords[user.id] !== password) {
-          return fail<User>('E-mail, usuário ou senha incorretos.');
-        }
-        dispatch({ type: 'SIGN_IN', userId: user.id });
-        return ok(user);
-      });
+      return authenticate(() => api.auth.login(identifier.trim(), password));
     },
-    [dispatch, findUserByIdentifier, withLoading],
+    [authenticate],
   );
 
   const signUp = useCallback(
@@ -668,44 +732,18 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
         );
       }
 
-      return withLoading(async () => {
-        await wait(FAKE_NETWORK_DELAY_MS);
-        const { users } = stateRef.current;
-        if (users.some((u) => u.email.toLowerCase() === email)) {
-          return fail<User>('Já existe uma conta com esse e-mail.');
-        }
-        if (users.some((u) => u.username.toLowerCase() === username)) {
-          return fail<User>('Esse nome de usuário já está em uso.');
-        }
-        const user: User = {
-          id: createId('u'),
-          name,
-          username,
-          email,
-          avatarUrl: null,
-          bio: '',
-          followingIds: [],
-          followersCount: 0,
-          followingCount: 0,
-          favoriteGameIds: [],
-        };
-        dispatch({ type: 'SIGN_UP', user, password: input.password });
-        return ok(user);
-      });
+      // E-mail/usuário repetidos são conferidos pelo servidor (409).
+      return authenticate(() =>
+        api.auth.register({ name, username, email, password: input.password }),
+      );
     },
-    [dispatch, withLoading],
+    [authenticate],
   );
 
   const signInWithProvider = useCallback(
-    (_provider: SocialProvider): Promise<ActionResult<User>> =>
-      withLoading(async () => {
-        await wait(FAKE_NETWORK_DELAY_MS);
-        const user = stateRef.current.users.find((u) => u.id === DEMO_USER_ID);
-        if (!user) return fail<User>('Não foi possível entrar agora.');
-        dispatch({ type: 'SIGN_IN', userId: user.id });
-        return ok(user);
-      }),
-    [dispatch, withLoading],
+    (provider: SocialProvider): Promise<ActionResult<User>> =>
+      authenticate(() => api.auth.social(provider)),
+    [authenticate],
   );
 
   const requestPasswordReset = useCallback(
@@ -714,16 +752,31 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
         return Promise.resolve(fail('Digite seu e-mail ou usuário no campo acima.'));
       }
       return withLoading(async () => {
-        await wait(FAKE_NETWORK_DELAY_MS);
-        const user = findUserByIdentifier(identifier);
-        if (!user) return fail<string>('Não encontramos uma conta com esses dados.');
-        return ok(user.email);
+        const result = await callApi(() => api.auth.forgotPassword(identifier.trim()));
+        return result.ok ? ok(result.data.email) : fail<string>(result.error);
       });
     },
-    [findUserByIdentifier, withLoading],
+    [callApi, withLoading],
   );
 
-  const signOut = useCallback(() => dispatch({ type: 'SIGN_OUT' }), [dispatch]);
+  const signOut = endSession;
+
+  const refresh = useCallback(async (): Promise<ActionResult> => {
+    if (!stateRef.current.currentUserId) return fail('Faça login para continuar.');
+    touchedLikesRef.current.clear();
+    const result = await callApi(fetchSessionData);
+    if (!result.ok) return fail(result.error);
+    // Curtidas alteradas DURANTE o refresh valem mais que o snapshot, que pode
+    // ter sido lido antes delas (senão o coração "desmarcaria" sozinho).
+    const touched = new Set([...touchedLikesRef.current, ...pendingLikesRef.current]);
+    const localLiked = new Set(stateRef.current.likedEntryIds);
+    const likedEntryIds = [
+      ...result.data.likedEntryIds.filter((id) => !touched.has(id)),
+      ...[...touched].filter((id) => localLiked.has(id)),
+    ];
+    dispatch({ type: 'LOAD_SESSION', data: { ...result.data, likedEntryIds } });
+    return ok(undefined);
+  }, [callApi, dispatch]);
 
   // -------------------------------------------------------------------------
   // Perfil
@@ -737,31 +790,29 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const updateProfile = useCallback(
-    (changes: ProfileChanges): ActionResult<User> => {
+    async (changes: ProfileChanges): Promise<ActionResult<User>> => {
       const me = requireCurrentUser();
       if (!me.ok) return me;
 
-      const name = changes.name !== undefined ? changes.name.trim() : me.data.name;
-      if (!name) return fail('O nome não pode ficar vazio.');
-      const bio = changes.bio !== undefined ? changes.bio.trim() : me.data.bio;
-      if (bio.length > MAX_BIO_LENGTH) {
+      const name = changes.name !== undefined ? changes.name.trim() : undefined;
+      if (name !== undefined && !name) return fail('O nome não pode ficar vazio.');
+      const bio = changes.bio !== undefined ? changes.bio.trim() : undefined;
+      if (bio !== undefined && bio.length > MAX_BIO_LENGTH) {
         return fail(`A bio pode ter no máximo ${MAX_BIO_LENGTH} caracteres.`);
       }
 
-      const user: User = {
-        ...me.data,
-        name,
-        bio,
-        avatarUrl: changes.avatarUrl !== undefined ? changes.avatarUrl : me.data.avatarUrl,
-      };
-      dispatch({ type: 'SAVE_USER', user });
-      return ok(user);
+      // `undefined` não vai no JSON: o servidor mantém o valor atual.
+      const result = await callApi(() =>
+        api.me.update({ name, bio, avatarUrl: changes.avatarUrl }),
+      );
+      if (result.ok) dispatch({ type: 'SAVE_USER', user: result.data });
+      return result;
     },
-    [dispatch, requireCurrentUser],
+    [callApi, dispatch, requireCurrentUser],
   );
 
   const setFavoriteGames = useCallback(
-    (gameIds: string[]): ActionResult<User> => {
+    async (gameIds: string[]): Promise<ActionResult<User>> => {
       const me = requireCurrentUser();
       if (!me.ok) return me;
 
@@ -771,11 +822,11 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
         return fail(`Escolha no máximo ${MAX_FAVORITE_GAMES} jogos favoritos.`);
       }
 
-      const user: User = { ...me.data, favoriteGameIds: unique };
-      dispatch({ type: 'SAVE_USER', user });
-      return ok(user);
+      const result = await callApi(() => api.me.setFavorites(unique));
+      if (result.ok) dispatch({ type: 'SAVE_USER', user: result.data });
+      return result;
     },
-    [dispatch, requireCurrentUser],
+    [callApi, dispatch, requireCurrentUser],
   );
 
   // -------------------------------------------------------------------------
@@ -783,8 +834,8 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
   // -------------------------------------------------------------------------
 
   const saveDiaryEntry = useCallback(
-    (input: DiaryEntryInput): ActionResult<DiaryEntry> => {
-      const { currentUserId, games, diaryEntries } = stateRef.current;
+    async (input: DiaryEntryInput): Promise<ActionResult<DiaryEntry>> => {
+      const { currentUserId, games } = stateRef.current;
       if (!currentUserId) return fail('Faça login para registrar jogos.');
 
       const game = games.find((g) => g.id === input.gameId);
@@ -793,40 +844,18 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       const error = validateDiaryChanges(game, input);
       if (error) return fail(error);
 
-      const now = nowISO();
-      const existing = diaryEntries.find(
-        (e) => e.userId === currentUserId && e.gameId === input.gameId,
-      );
-
-      // Registro "em branco" usado quando o jogo ainda não está no diário.
-      const base: DiaryEntry = existing ?? {
-        id: createId('d'),
-        userId: currentUserId,
-        gameId: game.id,
-        status: input.status,
-        rating: null,
-        review: '',
-        platform: input.platform,
-        hoursPlayed: null,
-        sharedToFeed: true,
-        containsSpoilers: false,
-        startedAt: null,
-        finishedAt: null,
-        likesCount: 0,
-        commentsCount: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      const entry = applyDiaryChanges(base, input, now);
-      dispatch({ type: 'SAVE_DIARY_ENTRY', entry });
-      return ok(entry);
+      // O servidor faz o "upsert" por (usuário, jogo), aplica as regras do
+      // registro (nota, datas automáticas...) e sincroniza a wishlist.
+      const result = await callApi(() => api.diary.save(input));
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SAVE_DIARY_ENTRY', entry: result.data.entry, wishlist: result.data.wishlist });
+      return ok(result.data.entry);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   const updateDiaryEntry = useCallback(
-    (entryId: string, changes: DiaryEntryChanges): ActionResult<DiaryEntry> => {
+    async (entryId: string, changes: DiaryEntryChanges): Promise<ActionResult<DiaryEntry>> => {
       const { currentUserId, games, diaryEntries } = stateRef.current;
       if (!currentUserId) return fail('Faça login para editar registros.');
 
@@ -840,41 +869,89 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       const error = validateDiaryChanges(game, changes);
       if (error) return fail(error);
 
-      const entry = applyDiaryChanges(current, changes, nowISO());
-      dispatch({ type: 'SAVE_DIARY_ENTRY', entry });
-      return ok(entry);
+      const result = await callApi(() => api.diary.update(entryId, changes));
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SAVE_DIARY_ENTRY', entry: result.data.entry, wishlist: result.data.wishlist });
+      return ok(result.data.entry);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   const removeDiaryEntry = useCallback(
-    (entryId: string): ActionResult => {
+    async (entryId: string): Promise<ActionResult> => {
       const { currentUserId, diaryEntries } = stateRef.current;
       const entry = diaryEntries.find((e) => e.id === entryId);
       if (!entry) return fail('Registro não encontrado.');
       if (entry.userId !== currentUserId) return fail('Você só pode remover os seus registros.');
 
+      const result = await callApi(() => api.diary.remove(entryId));
+      if (!result.ok) return fail(result.error);
       dispatch({ type: 'REMOVE_DIARY_ENTRY', entryId });
       return ok(undefined);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   // -------------------------------------------------------------------------
   // Social
   // -------------------------------------------------------------------------
 
+  /**
+   * Curtir é OTIMISTA: o coração muda na hora (a rede pode demorar e curtir
+   * é uma ação de baixo risco) e volta ao estado anterior se a API falhar.
+   */
   const toggleEntryLike = useCallback(
-    (entryId: string): ActionResult<boolean> => {
+    async (entryId: string): Promise<ActionResult<boolean>> => {
       const { currentUserId, diaryEntries, likedEntryIds } = stateRef.current;
       if (!currentUserId) return fail('Faça login para curtir.');
       if (!diaryEntries.some((e) => e.id === entryId)) return fail('Atividade não encontrada.');
 
-      const wasLiked = (likedEntryIds[currentUserId] ?? []).includes(entryId);
-      dispatch({ type: 'TOGGLE_ENTRY_LIKE', userId: currentUserId, entryId });
-      return ok(!wasLiked);
+      const wasLiked = likedEntryIds.includes(entryId);
+      // Toque repetido antes da resposta: ignora, para os pedidos não se cruzarem.
+      if (pendingLikesRef.current.has(entryId)) return ok(wasLiked);
+
+      const epoch = sessionEpochRef.current;
+      pendingLikesRef.current.add(entryId);
+      touchedLikesRef.current.add(entryId);
+      dispatch({ type: 'SET_ENTRY_LIKED', entryId, liked: !wasLiked });
+
+      const result = await callApi(() =>
+        wasLiked ? api.diary.unlike(entryId) : api.diary.like(entryId),
+      );
+      pendingLikesRef.current.delete(entryId);
+
+      if (!result.ok) {
+        // Desfaz a mudança otimista (se ainda for a mesma sessão).
+        if (epoch === sessionEpochRef.current) {
+          dispatch({ type: 'SET_ENTRY_LIKED', entryId, liked: wasLiked });
+        }
+        return fail(result.error);
+      }
+      return ok(result.data.liked);
     },
-    [dispatch],
+    [callApi, dispatch],
+  );
+
+  const toggleFollow = useCallback(
+    async (userId: string): Promise<ActionResult<boolean>> => {
+      const me = requireCurrentUser();
+      if (!me.ok) return fail(me.error);
+      if (userId === me.data.id) return fail('Você não pode seguir a si mesmo.');
+
+      const wasFollowing = me.data.followingIds.includes(userId);
+      // A API devolve a pessoa seguida; o próprio perfil (followingIds e
+      // contadores) é relido de /me para ficar igual ao servidor.
+      const result = await callApi(async () => {
+        const target = await (wasFollowing ? api.users.unfollow(userId) : api.users.follow(userId));
+        const updatedMe = await api.me.get();
+        return { target, updatedMe };
+      });
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SAVE_USER', user: result.data.target });
+      dispatch({ type: 'SAVE_USER', user: result.data.updatedMe });
+      return ok(!wasFollowing);
+    },
+    [callApi, dispatch, requireCurrentUser],
   );
 
   // -------------------------------------------------------------------------
@@ -882,37 +959,41 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
   // -------------------------------------------------------------------------
 
   const addToWishlist = useCallback(
-    (gameId: string): ActionResult => {
+    async (gameId: string): Promise<ActionResult> => {
       const { currentUserId, games } = stateRef.current;
       if (!currentUserId) return fail('Faça login para usar a lista de desejos.');
       if (!games.some((g) => g.id === gameId)) return fail('Jogo não encontrado.');
 
-      dispatch({
-        type: 'ADD_TO_WISHLIST',
-        userId: currentUserId,
-        item: { gameId, addedAt: nowISO() },
-      });
+      const result = await callApi(() => api.me.addToWishlist(gameId));
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SET_WISHLIST', wishlist: result.data });
       return ok(undefined);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   const removeFromWishlist = useCallback(
-    (gameId: string): ActionResult => {
+    async (gameId: string): Promise<ActionResult> => {
       const { currentUserId } = stateRef.current;
       if (!currentUserId) return fail('Faça login para usar a lista de desejos.');
-      dispatch({ type: 'REMOVE_FROM_WISHLIST', userId: currentUserId, gameId, at: nowISO() });
+
+      // Regra 3: o servidor também apaga o registro "Quero Jogar" do jogo.
+      const result = await callApi(() => api.me.removeFromWishlist(gameId));
+      if (!result.ok) return fail(result.error);
+      dispatch({
+        type: 'SET_WISHLIST',
+        wishlist: result.data.wishlist,
+        removedEntryId: result.data.removedEntryId,
+      });
       return ok(undefined);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   const toggleWishlist = useCallback(
-    (gameId: string): ActionResult<boolean> => {
-      const { currentUserId, wishlists } = stateRef.current;
-      const items = currentUserId ? (wishlists[currentUserId]?.items ?? []) : [];
-      const inWishlist = items.some((item) => item.gameId === gameId);
-      const result = inWishlist ? removeFromWishlist(gameId) : addToWishlist(gameId);
+    async (gameId: string): Promise<ActionResult<boolean>> => {
+      const inWishlist = stateRef.current.wishlist.items.some((item) => item.gameId === gameId);
+      const result = await (inWishlist ? removeFromWishlist(gameId) : addToWishlist(gameId));
       return result.ok ? ok(!inWishlist) : fail(result.error);
     },
     [addToWishlist, removeFromWishlist],
@@ -934,7 +1015,7 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const createList = useCallback(
-    (input: GameListInput): ActionResult<GameList> => {
+    async (input: GameListInput): Promise<ActionResult<GameList>> => {
       const { currentUserId, games } = stateRef.current;
       if (!currentUserId) return fail('Faça login para criar listas.');
 
@@ -945,61 +1026,60 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       const validIds = new Set(games.map((g) => g.id));
       const gameIds = [...new Set(input.gameIds ?? [])].filter((id) => validIds.has(id));
 
-      const now = nowISO();
-      const list: GameList = {
-        id: createId('l'),
-        ownerId: currentUserId,
-        title: title.data,
-        description: input.description?.trim() ?? '',
-        gameIds,
-        isPublic: input.isPublic ?? true,
-        createdAt: now,
-        updatedAt: now,
-      };
-      dispatch({ type: 'SAVE_LIST', list });
-      return ok(list);
+      const result = await callApi(() =>
+        api.lists.create({
+          title: title.data,
+          description: input.description?.trim() ?? '',
+          gameIds,
+          isPublic: input.isPublic ?? true,
+        }),
+      );
+      if (result.ok) dispatch({ type: 'SAVE_LIST', list: result.data });
+      return result;
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   const updateList = useCallback(
-    (listId: string, changes: GameListChanges): ActionResult<GameList> => {
+    async (listId: string, changes: GameListChanges): Promise<ActionResult<GameList>> => {
       const owned = getOwnedList(listId);
       if (!owned.ok) return owned;
 
-      let title = owned.data.title;
+      let title: string | undefined;
       if (changes.title !== undefined) {
         const validated = validateListTitle(changes.title);
         if (!validated.ok) return validated;
         title = validated.data;
       }
 
-      const list: GameList = {
-        ...owned.data,
-        title,
-        description:
-          changes.description !== undefined ? changes.description.trim() : owned.data.description,
-        isPublic: changes.isPublic ?? owned.data.isPublic,
-        updatedAt: nowISO(),
-      };
-      dispatch({ type: 'SAVE_LIST', list });
-      return ok(list);
+      const result = await callApi(() =>
+        api.lists.update(listId, {
+          title,
+          description: changes.description?.trim(),
+          isPublic: changes.isPublic,
+        }),
+      );
+      if (result.ok) dispatch({ type: 'SAVE_LIST', list: result.data });
+      return result;
     },
-    [dispatch, getOwnedList],
+    [callApi, dispatch, getOwnedList],
   );
 
   const deleteList = useCallback(
-    (listId: string): ActionResult => {
+    async (listId: string): Promise<ActionResult> => {
       const owned = getOwnedList(listId);
       if (!owned.ok) return fail(owned.error);
+
+      const result = await callApi(() => api.lists.remove(listId));
+      if (!result.ok) return fail(result.error);
       dispatch({ type: 'DELETE_LIST', listId });
       return ok(undefined);
     },
-    [dispatch, getOwnedList],
+    [callApi, dispatch, getOwnedList],
   );
 
   const addGameToList = useCallback(
-    (listId: string, gameId: string): ActionResult => {
+    async (listId: string, gameId: string): Promise<ActionResult> => {
       if (listId === WISHLIST_LIST_ID) return addToWishlist(gameId);
 
       const owned = getOwnedList(listId);
@@ -1007,50 +1087,49 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       if (!stateRef.current.games.some((g) => g.id === gameId)) return fail('Jogo não encontrado.');
       if (owned.data.gameIds.includes(gameId)) return ok(undefined); // já está: nada a fazer
 
-      dispatch({
-        type: 'SAVE_LIST',
-        list: { ...owned.data, gameIds: [...owned.data.gameIds, gameId], updatedAt: nowISO() },
-      });
+      const result = await callApi(() => api.lists.addGame(listId, gameId));
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SAVE_LIST', list: result.data });
       return ok(undefined);
     },
-    [addToWishlist, dispatch, getOwnedList],
+    [addToWishlist, callApi, dispatch, getOwnedList],
   );
 
   const removeGameFromList = useCallback(
-    (listId: string, gameId: string): ActionResult => {
+    async (listId: string, gameId: string): Promise<ActionResult> => {
       if (listId === WISHLIST_LIST_ID) return removeFromWishlist(gameId);
 
       const owned = getOwnedList(listId);
       if (!owned.ok) return fail(owned.error);
       if (!owned.data.gameIds.includes(gameId)) return ok(undefined);
 
-      dispatch({
-        type: 'SAVE_LIST',
-        list: {
-          ...owned.data,
-          gameIds: owned.data.gameIds.filter((id) => id !== gameId),
-          updatedAt: nowISO(),
-        },
-      });
+      const result = await callApi(() => api.lists.removeGame(listId, gameId));
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SAVE_LIST', list: result.data });
       return ok(undefined);
     },
-    [dispatch, getOwnedList, removeFromWishlist],
+    [callApi, dispatch, getOwnedList, removeFromWishlist],
   );
 
   const toggleSavedList = useCallback(
-    (listId: string): ActionResult<boolean> => {
+    async (listId: string): Promise<ActionResult<boolean>> => {
       const { currentUserId, lists, savedListIds } = stateRef.current;
       if (!currentUserId) return fail('Faça login para salvar listas.');
       const list = lists.find((l) => l.id === listId);
       if (!list) return fail('Lista não encontrada.');
       if (list.ownerId === currentUserId) return fail('Essa lista já é sua.');
 
-      const wasSaved = (savedListIds[currentUserId] ?? []).includes(listId);
+      const wasSaved = savedListIds.includes(listId);
       if (!wasSaved && !list.isPublic) return fail('Essa lista é privada.');
-      dispatch({ type: 'TOGGLE_SAVED_LIST', userId: currentUserId, listId });
+
+      const result = await callApi(() =>
+        wasSaved ? api.me.unsaveList(listId) : api.me.saveList(listId),
+      );
+      if (!result.ok) return fail(result.error);
+      dispatch({ type: 'SET_SAVED_LISTS', listIds: result.data });
       return ok(!wasSaved);
     },
-    [dispatch],
+    [callApi, dispatch],
   );
 
   // -------------------------------------------------------------------------
@@ -1066,15 +1145,9 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
 
   const gamesById = useMemo(() => new Map(state.games.map((g) => [g.id, g])), [state.games]);
 
-  const myWishlist = (currentUserId && state.wishlists[currentUserId]) || EMPTY_WISHLIST;
-  const myLikedIds = useMemo(
-    () => new Set(currentUserId ? (state.likedEntryIds[currentUserId] ?? []) : []),
-    [state.likedEntryIds, currentUserId],
-  );
-  const mySavedIds = useMemo(
-    () => (currentUserId ? (state.savedListIds[currentUserId] ?? []) : []),
-    [state.savedListIds, currentUserId],
-  );
+  const myWishlist = currentUserId ? state.wishlist : EMPTY_WISHLIST;
+  const myLikedIds = useMemo(() => new Set(state.likedEntryIds), [state.likedEntryIds]);
+  const mySavedIds = state.savedListIds;
 
   const myDiary = useMemo(
     () => state.diaryEntries.filter((e) => e.userId === currentUserId).sort(byMostRecent),
@@ -1283,9 +1356,16 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
 
   const isEntryLiked = useCallback((entryId: string) => myLikedIds.has(entryId), [myLikedIds]);
 
+  // `likesCount` do servidor conta só as curtidas de OUTRAS pessoas; a do
+  // usuário logado é somada aqui (assim a mudança otimista aparece na hora).
   const getEntryLikes = useCallback(
     (entry: DiaryEntry) => entry.likesCount + (myLikedIds.has(entry.id) ? 1 : 0),
     [myLikedIds],
+  );
+
+  const isFollowing = useCallback(
+    (userId: string) => currentUser?.followingIds.includes(userId) ?? false,
+    [currentUser],
   );
 
   const isListSaved = useCallback((listId: string) => mySavedIds.includes(listId), [mySavedIds]);
@@ -1298,12 +1378,16 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
     () => ({
       currentUser,
       isAuthenticated: currentUser !== null,
+      isRestoringSession,
+      restoreError,
+      retryRestore: restoreSession,
       isAuthenticating,
       signIn,
       signUp,
       signInWithProvider,
       requestPasswordReset,
       signOut,
+      refresh,
 
       updateProfile,
       setFavoriteGames,
@@ -1342,6 +1426,8 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       isEntryLiked,
       getEntryLikes,
       toggleEntryLike,
+      isFollowing,
+      toggleFollow,
 
       saveDiaryEntry,
       updateDiaryEntry,
@@ -1361,12 +1447,16 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
     }),
     [
       currentUser,
+      isRestoringSession,
+      restoreError,
+      restoreSession,
       isAuthenticating,
       signIn,
       signUp,
       signInWithProvider,
       requestPasswordReset,
       signOut,
+      refresh,
       updateProfile,
       setFavoriteGames,
       state.games,
@@ -1400,6 +1490,8 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
       isEntryLiked,
       getEntryLikes,
       toggleEntryLike,
+      isFollowing,
+      toggleFollow,
       saveDiaryEntry,
       updateDiaryEntry,
       removeDiaryEntry,
@@ -1428,7 +1520,7 @@ export function GameDexProvider({ children }: { children: ReactNode }) {
  *
  * @example
  * const { continuePlaying, saveDiaryEntry } = useGameDex();
- * const result = saveDiaryEntry({ gameId: 'g4', status: 'zerado', rating: 4.5, platform: 'PC' });
+ * const result = await saveDiaryEntry({ gameId: '4', status: 'zerado', rating: 4.5, platform: 'PC' });
  * if (!result.ok) Alert.alert('Ops', result.error);
  */
 export function useGameDex(): GameDexContextValue {

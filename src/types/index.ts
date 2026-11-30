@@ -3,7 +3,14 @@
  *
  * Tudo que representa "dados do app" (jogo, usuário, registro de diário,
  * wishlist e listas) é definido aqui, num único lugar, para ser reutilizado
- * pelo Contexto, pelos mocks e pelas telas.
+ * pelo Contexto, pela camada HTTP (src/services) e pelas telas.
+ *
+ * Os formatos são EXATAMENTE os do JSON da API REST (server/): os mappers do
+ * back-end convertem as linhas do banco (colunas em português, ids inteiros)
+ * para estes objetos (campos em inglês, ids em texto).
+ *
+ * Este arquivo não importa nada de React Native, então pode ser usado também
+ * em scripts Node (ex.: um teste de fumaça da API).
  */
 
 // ---------------------------------------------------------------------------
@@ -110,10 +117,10 @@ export interface Game {
   genres: string[];
   platforms: GamePlatform[];
   synopsis: string;
-  /** Média da comunidade (mock), de 0 a 5. */
+  /** Média da comunidade (base do catálogo + notas do GameDex), de 0 a 5. */
   averageRating: number;
   ratingsCount: number;
-  /** Registros na última semana (mock) — ordena "Em alta na comunidade". */
+  /** Registros na última semana — ordena "Em alta na comunidade". */
   weeklyLogs: number;
 }
 
@@ -121,13 +128,14 @@ export interface User {
   id: string;
   name: string;
   username: string;
+  /** E-mail real só do usuário logado; para as outras pessoas a API manda `''` (privacidade). */
   email: string;
   /** `null` = sem foto (a UI mostra o ícone de pessoa, como no protótipo). */
   avatarUrl: string | null;
   bio: string;
   /** Quem esta pessoa segue (alimenta a aba "Seguindo" do Início). */
   followingIds: string[];
-  /** Contadores públicos exibidos no perfil (mock). */
+  /** Contadores públicos exibidos no perfil (calculados pelo servidor). */
   followersCount: number;
   followingCount: number;
   /** Até 4 jogos favoritos exibidos no perfil. */
@@ -158,7 +166,7 @@ export interface DiaryEntry {
   /** Datas ISO 8601; `null` = não informada. */
   startedAt: string | null;
   finishedAt: string | null;
-  /** Curtidas de OUTRAS pessoas (mock). A curtida do usuário logado fica em `likedEntryIds`. */
+  /** Curtidas de OUTRAS pessoas. A curtida do usuário logado fica em `likedEntryIds`. */
   likesCount: number;
   commentsCount: number;
   createdAt: string;
@@ -169,6 +177,22 @@ export interface DiaryEntry {
 export interface WishlistItem {
   gameId: string;
   addedAt: string;
+}
+
+/** Lista de desejos do usuário logado + quando foi alterada ("Atualizada hoje"). */
+export interface Wishlist {
+  /** Do item mais recente para o mais antigo. */
+  items: WishlistItem[];
+  /** ISO 8601; `''` se a wishlist nunca foi alterada. */
+  updatedAt: string;
+}
+
+/** Comentário numa atividade do diário (por enquanto só a API usa). */
+export interface EntryComment {
+  id: string;
+  userId: string;
+  text: string;
+  createdAt: string;
 }
 
 /** Lista personalizada (ex.: "Favoritos de todos os tempos"). */
@@ -245,3 +269,40 @@ export type SocialProvider = 'google' | 'apple';
 export type ActionResult<T = void> =
   | { ok: true; data: T }
   | { ok: false; error: string };
+
+// ---------------------------------------------------------------------------
+// Respostas da API que não são entidades
+// ---------------------------------------------------------------------------
+
+/** Resposta de cadastro/login: token JWT + o usuário autenticado. */
+export interface AuthResponse {
+  token: string;
+  user: User;
+}
+
+/**
+ * Resposta ao salvar/editar um registro do diário. A wishlist vem junto
+ * porque as regras de sincronização Diário ↔ Wishlist rodam no servidor,
+ * na mesma transação do registro.
+ */
+export interface DiarySaveResponse {
+  entry: DiaryEntry;
+  wishlist: Wishlist;
+}
+
+/** Resposta ao remover um jogo da wishlist (regra 3: apaga o "Quero Jogar"). */
+export interface WishlistRemoveResponse {
+  wishlist: Wishlist;
+  /** Id do registro "Quero Jogar" apagado junto, ou `null`. */
+  removedEntryId: string | null;
+}
+
+export interface LikeResponse {
+  liked: boolean;
+  likesCount: number;
+}
+
+/** Corpo de erro padrão da API (toda resposta não-2xx). */
+export interface ApiErrorBody {
+  error: { code: string; message: string };
+}

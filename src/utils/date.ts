@@ -67,10 +67,6 @@ export function formatRelativeDays(iso: string, now: number = Date.now()): strin
   return years === 1 ? 'há 1 ano' : `há ${years} anos`;
 }
 
-/** Datas relativas a "agora" — usadas nos mocks para o feed parecer vivo. */
-export const hoursAgo = (h: number) => new Date(Date.now() - h * HOUR).toISOString();
-export const daysAgo = (d: number) => new Date(Date.now() - d * DAY).toISOString();
-
 /** "Hoje" sem horário (00:00 local) em ISO — útil como data padrão. */
 export function todayISO(): string {
   const d = new Date();

@@ -14,12 +14,17 @@
  * Stack troca sozinho de Login → MainTabs; ao sair, volta para Login e o
  * histórico autenticado é descartado. A tela de Login NÃO chama navigate.
  *
+ * Ao abrir o app, enquanto o Contexto confere o token salvo e carrega os
+ * dados da API (`isRestoringSession`), mostramos só o fundo escuro com um
+ * indicador — assim quem já estava logado não vê a tela de Login "piscar".
+ *
  * Todas as telas desenham o próprio cabeçalho (título grande + subtítulo,
  * como no Figma), então `headerShown: false` é o padrão.
  */
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
 
 import TabBar from '../components/TabBar';
 import { useGameDex } from '../context/GameDexContext';
@@ -71,7 +76,15 @@ function MainTabs() {
 // ===========================================================================
 
 export default function Routes() {
-  const { isAuthenticated } = useGameDex();
+  const { isAuthenticated, isRestoringSession } = useGameDex();
+
+  if (isRestoringSession) {
+    return (
+      <View style={styles.restoring} accessibilityLabel="Carregando">
+        <ActivityIndicator color={colors.textSecondary} />
+      </View>
+    );
+  }
 
   return (
     <NavigationContainer theme={navigationTheme}>
@@ -122,3 +135,12 @@ export default function Routes() {
     </NavigationContainer>
   );
 }
+
+const styles = StyleSheet.create({
+  restoring: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.background,
+  },
+});

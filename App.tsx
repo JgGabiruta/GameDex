@@ -2,14 +2,16 @@
  * App.tsx — ponto de entrada visual do GameDex.
  *
  * 1. Carrega a fonte Inter (a do protótipo). Enquanto carrega, mostra só o
- *    fundo escuro para não "piscar" com a fonte do sistema.
+ *    fundo escuro no lugar das rotas, para não "piscar" com a fonte do sistema.
  * 2. Providers (de fora para dentro):
  *    - SafeAreaProvider → insets (notch, barra de gestos) para toda a árvore.
- *    - GameDexProvider  → estado global (usuário, jogos, diário, listas...).
+ *    - GameDexProvider  → estado global (usuário, jogos, diário, listas...),
+ *                         carregado da API REST do GameDex (pasta server/).
  *    - Routes           → NavigationContainer + Stack + Bottom Tabs.
  *
  * O GameDexProvider fica ACIMA das rotas porque a navegação depende dele
- * (decide entre a tela de Login e o app autenticado).
+ * (decide entre a tela de Login e o app autenticado). Ele já começa a
+ * restaurar a sessão salva (token no SecureStore) enquanto a fonte carrega.
  */
 import {
   Inter_400Regular,
@@ -35,15 +37,13 @@ export default function App() {
   });
 
   // Se a fonte falhar (ex.: sem internet no primeiro uso), segue com a do sistema.
-  if (!fontsLoaded && !fontError) {
-    return <View style={{ flex: 1, backgroundColor: colors.background }} />;
-  }
+  const fontsReady = fontsLoaded || fontError != null;
 
   return (
     <SafeAreaProvider>
       <GameDexProvider>
         <StatusBar style="light" />
-        <Routes />
+        {fontsReady ? <Routes /> : <View style={{ flex: 1, backgroundColor: colors.background }} />}
       </GameDexProvider>
     </SafeAreaProvider>
   );
